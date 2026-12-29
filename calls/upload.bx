@@ -1,0 +1,414 @@
+/*
+  upload: files and data of any size.
+
+    let made: Made = storage.upload('/upload/storage/v1/b/menus/o')
+      .query("name", "ete/carte.pdf")
+      .kind("application/pdf")
+      .file("carte.pdf")
+      .read()
+
+  Something small goes in one request. The rest goes in pieces, after a first request
+  that opens a session at Google: when the connection drops, Google says how much it has,
+  and it goes on from there.
+*/
+
+import calls.content.{Content, Reader}
+import calls.request.{Request}
+import calls.service.{Service}
+import calls.session
+import core.addresses
+import core.problems
+import crypto
+import gzip
+import http
+import json
+import jsonvalue
+
+// Google wants pieces of a multiple of this.
+let UNIT = 262_144
+
+type Upload {
+  private request: Request
+  private content: Content = content.Nothing
+  private metadata: String = ""
+  private body_type: String = "application/octet-stream"
+  private piece: Int = 8_388_608
+  private tell: (fn(Int, Int?))? = none
+  private save: (fn(String) -> !)? = none
+  private place: String = ""
+
+  // ================================================================ what
+
+  fn data(self, data: Bytes) -> Upload {
+    self.with(content.Memory(data))
+  }
+
+  fn file(self, path: String) -> Upload {
+    self.with(content.FromPath(path))
+  }
+
+  // Data as it comes, of a size that nobody knows yet: `next` gives a piece each time,
+  // of any size, and `none` at the end.
+  fn pieces(self, next: fn() -> Bytes?!) -> Upload {
+    self.with(content.Pieces(next))
+  }
+
+  private fn with(self, content: Content) -> Upload {
+    var u = self
+    u.content = content
+    u
+  }
+
+  // What it is: "application/pdf".
+  fn kind(self, content_type: String) -> Upload {
+    var u = self
+    u.body_type = content_type
+    u
+  }
+
+  // What the service should know about it, as JSON.
+  fn about(self, metadata: Json) -> Upload {
+    var u = self
+    u.metadata = metadata
+    u
+  }
+
+  fn query(self, name: String, value: String) -> Upload {
+    var u = self
+    u.request = self.request.query(name, value)
+    u
+  }
+
+  fn header(self, name: String, value: String) -> Upload {
+    var u = self
+    u.request = self.request.header(name, value)
+    u
+  }
+
+  // Something small, sent in one request, may be sent twice when it's not sure that it
+  // arrived. What goes in pieces is always taken up where it stopped.
+  fn safe_to_repeat(self) -> Upload {
+    var u = self
+    u.request = self.request.safe_to_repeat()
+    u
+  }
+
+  // ================================================================ how
+
+  // The size of the pieces, 8 MB unless you say: that much is in memory. It's rounded up
+  // to a multiple of 256 KB, as Google wants.
+  fn piece_size(self, bytes: Int) -> Upload {
+    var u = self
+    u.piece = bytes <= UNIT ? UNIT : (bytes + UNIT - 1) / UNIT * UNIT
+    u
+  }
+
+  // Calls `tell` after each piece, with the bytes that Google has, and all of them when
+  // that's known.
+  fn progress(self, tell: fn(Int, Int?)) -> Upload {
+    var u = self
+    u.tell = tell
+    u
+  }
+
+  /*
+    Calls `save` with the session's address when it begins, so that another program can
+    go on with `resume`, within a week. Whoever has the address can write there: keep it
+    as you keep a password.
+  */
+  fn on_session(self, save: fn(String) -> !) -> Upload {
+    var u = self
+    u.save = save
+    u
+  }
+
+  // Goes on with a session that began before. The file or data has to be the same.
+  fn resume(self, session: String) -> Upload {
+    var u = self
+    u.place = session
+    u
+  }
+
+  // Ends a session that will not go on. What was sent is gone.
+  fn cancel(self, session: String) -> ! {
+    check_place(self.request.service, session)
+    let r = self.ask("DELETE", session, {}, "".to_bytes())
+    if r.code >= 300 and r.code != 499 and r.code != 404 and r.code != 410 {
+      return problems.of(self.request.service.name, r, [session])
+    }
+  }
+
+  // ================================================================ sending
+
+  // The answer's JSON as a type of yours.
+  fn read[T](self) -> T! {
+    let r = self.send()
+    let value: T = json.decode(r.body) catch e {
+      return Failed("gcp: {self.request.service.name}: the answer isn't what was expected: {problems.cut(e.message)}")
+    }
+    value
+  }
+
+  fn send(self) -> http.Response! {
+    var reader = content.open(self.content)
+    let got: http.Response! = self.send_all(reader)
+    reader.close()
+    got
+  }
+
+  private fn send_all(self, from: Reader) -> http.Response! {
+    var reader = from
+    if self.place != "" {
+      return self.go_on(reader)
+    }
+
+    // All of it in the first piece: one request is enough.
+    let first = reader.next(self.piece)
+    if reader.at_end() {
+      let r = self.at_once(first)
+      check_sum(r, gzip.crc32c(first, 0), self.request.service.name)
+      return r
+    }
+    self.in_pieces(reader, self.begin(reader.total)?, first, 0, 0)
+  }
+
+  // ---------------------------------------------------------------- one request
+
+  private fn at_once(self, data: Bytes) -> http.Response! {
+    if self.metadata == "" {
+      return self.request.query("uploadType", "media").bytes(data, self.body_type).send()
+    }
+
+    // The JSON and the data in one body, with a line between that is in neither.
+    let line = "binx{crypto.random_bytes(16).hex()}"
+    let kind = self.body_type.replace("\r", " ").replace("\n", " ")
+    let before = "--{line}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{self.metadata}\r\n--{line}\r\nContent-Type: {kind}\r\n\r\n"
+    let body = before.to_bytes() + data + "\r\n--{line}--\r\n".to_bytes()
+    self.request.query("uploadType", "multipart").bytes(body, "multipart/related; boundary={line}").send()
+  }
+
+  // ---------------------------------------------------------------- a session
+
+  // Opens the session: its address comes in a header.
+  private fn begin(self, total: Int?) -> String! {
+    var r = self.request.query("uploadType", "resumable").header("x-upload-content-type", self.body_type).safe_to_repeat()
+    match total {
+      some(n) -> r = r.header("x-upload-content-length", "{n}")
+      none -> {}
+    }
+    if self.metadata != "" {
+      r = r.text(self.metadata, "application/json; charset=UTF-8")
+    }
+    let place = r.send()?.header_of("location") ?? ""
+    check_place(self.request.service, place)
+    match self.save {
+      some(save) -> save(place)?
+      none -> {}
+    }
+    place
+  }
+
+  // Takes up a session that began before.
+  private fn go_on(self, from: Reader) -> http.Response! {
+    var reader = from
+    let name = self.request.service.name
+    check_place(self.request.service, self.place)
+    let policy = session.policy_of(self.request.service.session)
+    let start = match policy.run(fn() => self.how_much(self.place, reader.total))? {
+      Finished(r) -> return r
+      Has(bytes) -> bytes
+    }
+
+    // What Google has already is read again only to add it up.
+    var sum = 0
+    var at = 0
+    while at < start {
+      let skipped = reader.next(self.piece < start - at ? self.piece : start - at)
+      if skipped.len() == 0 {
+        return Conflict("gcp: {name}: Google has more of this than there is: it isn't the same file")
+      }
+      sum = gzip.crc32c(skipped, sum)
+      at += skipped.len()
+    }
+    let next = reader.next(self.piece)
+    self.in_pieces(reader, self.place, next, at, sum)
+  }
+
+  private fn in_pieces(self, from: Reader, place: String, first: Bytes, start: Int, before: Int) -> http.Response! {
+    let name = self.request.service.name
+    var reader = from
+    var data = first
+    var at = start
+    var sum = before
+    while true {
+      sum = gzip.crc32c(data, sum)
+      let last = reader.at_end()
+      let end = at + data.len()
+      let total = last ? end : reader.total
+      match self.send_part(Part(place, at, data, last, total, sum))? {
+        Finished(r) -> {
+          if not last {
+            return Conflict("gcp: {name}: Google says that it's complete, before the end")
+          }
+          self.report(end, end)
+          check_sum(r, sum, name)
+          return r
+        }
+        Has(_) -> self.report(end, total)
+      }
+      at = end
+      data = reader.next(self.piece)?
+    }
+  }
+
+  private fn report(self, sent: Int, total: Int?) {
+    match self.tell {
+      some(tell) -> tell(sent, total)
+      none -> {}
+    }
+  }
+
+  /*
+    One piece, until Google has all of it, and for the last one until it says that the
+    whole is complete. Google may keep only a part of what it gets.
+  */
+  private fn send_part(self, p: Part) -> Where! {
+    let name = self.request.service.name
+    let policy = session.policy_of(self.request.service.session)
+    let end = p.at + p.data.len()
+    var have = p.at
+    var still = 0
+    while still < MOST_STILL {
+      let from = have
+      let got = policy.run_with(fn(n) => self.try_part(p, from, n))
+      match got {
+        Finished(_) -> return got
+        Has(bytes) -> {
+          if bytes < p.at or bytes > end {
+            return Conflict("gcp: {name}: Google has {bytes} bytes, which can't be")
+          }
+          if bytes == end and not p.last {
+            return got
+          }
+          still = bytes > have ? 0 : still + 1
+          have = bytes
+        }
+      }
+    }
+    Unavailable("gcp: {name}: Google takes the data, and doesn't go on")
+  }
+
+  // After a failure, Google is asked first how much of it arrived.
+  private fn try_part(self, p: Part, from: Int, n: Int) -> Where! {
+    var at = from
+    if n > 1 {
+      match self.how_much(p.place, p.total)? {
+        Finished(r) -> return Finished(r)
+        Has(bytes) -> at = bytes
+      }
+      if at < p.at or at > p.at + p.data.len() {
+        return Has(at)
+      }
+    }
+
+    let rest = p.data.slice(at - p.at, p.data.len())
+    var headers = {"content-range": range(at, rest.len(), p.total)}
+    if p.last {
+      headers["x-goog-hash"] = "crc32c={content.sum_text(p.sum)}"
+    }
+    arrived(self.request.service.name, self.ask("PUT", p.place, headers, rest)?, p.place)
+  }
+
+  private fn how_much(self, place: String, total: Int?) -> Where! {
+    let r = self.ask("PUT", place, {"content-range": range(0, 0, total)}, "".to_bytes())
+    arrived(self.request.service.name, r, place)
+  }
+
+  private fn ask(self, method: String, place: String, headers: Map[String, String], data: Bytes) -> http.Response! {
+    let s = self.request.service
+    var ask = request.client(s.session.settings).with_headers(headers).with_bytes(data, self.body_type)
+
+    // The address opens the door by itself. The token goes with it only to the server
+    // that it was going to anyway.
+    if addresses.origin_of(place) == addresses.origin_of(s.address) {
+      ask = ask.with_headers(session.headers_of(s.session, s.how, "")?)
+    }
+    ask.send(method, place) catch e {
+      return problems.no_answer(s.name, e, [place])
+    }
+  }
+}
+
+fn of(request: Request) -> Upload {
+  Upload(request)
+}
+
+// How many times Google may answer without having more, before it's a failure.
+let MOST_STILL = 5
+
+private type Part {
+  place: String
+  at: Int
+  data: Bytes
+  last: Bool
+  total: Int?
+  sum: Int
+}
+
+// What Google has: everything, with its answer, or so many bytes.
+private enum Where {
+  Finished(r: http.Response)
+  Has(bytes: Int)
+}
+
+private fn arrived(name: String, r: http.Response, place: String) -> Where! {
+  if r.code == 308 {
+    // "bytes=0-524287". Without it, nothing arrived.
+    let range = r.header_of("range") ?? ""
+    let last = range.slice((range.find("-") ?? -1) + 1, range.len()).to_int()
+    return Has(range == "" ? 0 : (last ?? -2) + 1)
+  }
+  if r.code >= 200 and r.code < 300 {
+    return Finished(r)
+  }
+  if r.code == 404 or r.code == 410 {
+    return NotFound("gcp: {name}: this upload's session has ended: begin again", {"status": "{r.code}"})
+  }
+  problems.of(name, r, [place])
+}
+
+private fn range(at: Int, count: Int, total: Int?) -> String {
+  let all = match total {
+    some(n) -> "{n}"
+    none -> "*"
+  }
+  count == 0 ? "bytes */{all}" : "bytes {at}-{at + count - 1}/{all}"
+}
+
+/*
+  The session's address came from outside, and gets the data: it's on the same server
+  that was called, or on another of Google's.
+*/
+private fn check_place(service: Service, place: String) -> ! {
+  if place == "" {
+    return Failed("gcp: {service.name}: Google didn't say where to send the data")
+  }
+  if addresses.origin_of(place) == addresses.origin_of(service.address) and not addresses.has_blank(place) {
+    return
+  }
+  let server = addresses.server_of(place, "the address of the upload")
+  if not server.ends_with(".{service.session.universe}") {
+    return Forbidden("gcp: {service.name}: the upload would go to {problems.cut(server)}, which isn't Google's")
+  }
+}
+
+// Storage answers with the checksum of what it has.
+private fn check_sum(r: http.Response, sum: Int, name: String) -> ! {
+  let tree = jsonvalue.parse(r.body) catch _ {
+    return
+  }
+  let theirs = problems.text(tree, "crc32c")
+  if theirs != "" and theirs != content.sum_text(sum) {
+    return Failed("gcp: {name}: what arrived isn't what was sent (its checksum is another)", {"code": "CHECKSUM"})
+  }
+}

@@ -1,0 +1,67 @@
+/*
+  source: where tokens come from. Each kind of credentials is one, and you can write
+  your own.
+*/
+
+import core.settings.{Settings}
+import tokens.token.{Token}
+
+/*
+  Which token is wanted. An access token for these scopes, or an ID token for an
+  audience.
+*/
+type Want {
+  // With a space between.
+  scopes: String = ""
+  audience: String = ""
+  settings: Settings
+
+  // What the kept tokens are told apart by.
+  fn key(self) -> String {
+    self.audience == "" ? "a {self.scopes}" : "i {self.audience}"
+  }
+}
+
+// A signature, and whose it is.
+type Signed {
+  signature: Bytes
+  key_id: String
+  email: String
+}
+
+/*
+  A place that gives tokens. For one of your own, `token` is enough:
+
+    type FromVault implements gcp.Source {
+      address: String
+
+      fn token(self, want: gcp.Want) -> gcp.Token! {
+        ...
+      }
+    }
+
+  It's called when a new token is needed, not for each request, and in a process of its
+  own.
+*/
+interface Source {
+  fn token(self, want: Want) -> Token!
+
+  // An ID token for `want.audience`: who calls, for Cloud Run and the like.
+  fn id_token(self, _want: Want) -> Token! {
+    return Invalid("gcp: these credentials can't make ID tokens: use a service account, or act as one with acting_as(email)")
+  }
+
+  // The service account's email address.
+  fn email(self, _settings: Settings) -> String! {
+    return Invalid("gcp: these credentials don't say which account they are")
+  }
+
+  // Signs `data` as the service account.
+  fn sign(self, _data: Bytes, _settings: Settings) -> Signed! {
+    return Invalid("gcp: these credentials can't sign: use a service account, or act as one with acting_as(email)")
+  }
+
+  // The session that uses it was closed: for a source with a process of its own.
+  fn close(self) {
+  }
+}

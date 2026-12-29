@@ -1,0 +1,265 @@
+// Acting as another service account, tokens with less rights, Google Distributed Cloud,
+// and the simple kinds.
+
+import base64
+import calls.service
+import fs
+import gcp
+import http
+import json
+import jsonvalue
+import tests.pretend
+import url
+import x509
+
+let REPORTS = "reports@montreal-shop.iam.gserviceaccount.com"
+let IAM = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
+let USER = '"type": "authorized_user", "client_id": "app-1", "client_secret": "s", "refresh_token": "r"'
+
+fn iam(s: http.Sent) -> http.Response {
+  if s.url.ends_with(":generateAccessToken") {
+    return http.text('{"accessToken": "ya29.reports", "expireTime": "2099-01-01T00:00:00Z"}')
+  }
+  if s.url.ends_with(":generateIdToken") {
+    return http.text('{"token": "' + (pretend.id_token("https://orders.example", 4_102_444_800) catch _ { "" }) + '"}')
+  }
+  if s.url.ends_with(":signBlob") {
+    return http.text('{"keyId": "k1", "signedBlob": "' + base64.encode("signed".to_bytes()) + '"}')
+  }
+  if s.url.ends_with(":signJwt") {
+    return http.text('{"keyId": "k1", "signedJwt": "a.b.c"}')
+  }
+  if s.body.contains("assertion=a.b.c") {
+    return pretend.token_answer("ya29.for-ana", 3600)
+  }
+  pretend.token_answer("ya29.mine", 3600)
+}
+
+fn mine() -> gcp.Session! {
+  gcp.session_from_json("\{{USER}\}", gcp.AuthorizedUser, pretend.quick())
+}
+
+fn test_acting_as_another_account() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(iam)
+  let me = mine()?.with_quota_project("payer")
+  let s = me.acting_as(REPORTS)
+  assert_eq(s.kind, gcp.ImpersonatedServiceAccount)
+  assert_eq(s.token()?.text, "ya29.reports")
+  assert_eq(s.email()?, REPORTS)
+
+  let asked = http.sent()[1]
+  assert_eq(asked.url, "{IAM}{REPORTS}:generateAccessToken")
+  assert_eq(asked.headers["Authorization"] ?? "", "Bearer ya29.mine")
+  assert_eq(asked.headers["x-goog-user-project"] ?? "", "payer")
+  assert_eq(asked.body, '{"scope":["https://www.googleapis.com/auth/cloud-platform"],"lifetime":"3600s","delegates":[]}')
+
+  assert_eq(s.id_token("https://orders.example")?.expired(), false)
+  assert_eq(http.sent()[2].body, '{"audience":"https://orders.example","includeEmail":true,"delegates":[]}')
+  let signed = s.sign("menu".to_bytes())
+  assert_eq(signed.signature.to_string() ?? "", "signed")
+  assert_eq(signed.key_id, "k1")
+  assert_eq(signed.email, REPORTS)
+
+  // My own token was asked for once: closing the other session leaves mine.
+  s.close()
+  assert_eq(me.token()?.text, "ya29.mine")
+  assert_eq(http.sent().len(), 4)
+
+  let far = me.acting_through(["middle@montreal-shop.iam.gserviceaccount.com"], REPORTS)
+  let _ = far.token()
+  pretend.assert_has(http.sent()[4].body, '"delegates":["projects/-/serviceAccounts/middle@montreal-shop.iam.gserviceaccount.com"]')
+
+  for bad in ["", "..", "a/b", "a b@x", "a?b"] {
+    pretend.assert_has(pretend.failure(me.acting_as(bad)), "a service account is an email address")
+    pretend.assert_has(pretend.failure(me.acting_through([bad], REPORTS)), "a service account is an email address")
+  }
+}
+
+fn test_acting_for_a_person() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(iam)
+  var settings = pretend.quick()
+  settings.subject = "ana@montreal-shop.example.com"
+  let s = gcp.session_with_token("ya29.given", settings)?.acting_as(REPORTS)
+  assert_eq(s.token()?.text, "ya29.for-ana")
+  let asked = http.sent()[0]
+  assert_eq(asked.url, "{IAM}{REPORTS}:signJwt")
+  pretend.assert_has(asked.body, '\\"sub\\":\\"ana@montreal-shop.example.com\\"')
+}
+
+fn said(body: String) -> String! {
+  http.fake_with(fn(_s) => http.text(body))
+  pretend.failure(gcp.session_with_token("mine", pretend.quick())?.acting_as(REPORTS)?.token())
+}
+
+fn test_answers_of_iam_that_cant_be_used() -> ! {
+  let _ = pretend.clean()
+  let s = gcp.session_with_token("mine", pretend.quick())
+  pretend.assert_has(said("[")?, "gave an answer that can't be read")
+  pretend.assert_has(said('{"expireTime": "2099-01-01T00:00:00Z"}')?, "gave no token")
+  pretend.assert_has(said('{"accessToken": "a", "expireTime": "tomorrow"}')?, "didn't say when its token ends")
+  pretend.assert_has(said('{"accessToken": "a", "expireTime": "2001-01-01T00:00:00Z"}')?, "has already expired")
+  pretend.assert_has(said('{"accessToken": "a\\nb", "expireTime": "2099-01-01T00:00:00Z"}')?, "something strange in it")
+  pretend.assert_has(said('{"accessToken": "' + "a".repeat(40_000) + '", "expireTime": "2099-01-01T00:00:00Z"}')?, "a token that is too long")
+
+  http.fake_with(fn(_s) => http.text('{"signedBlob": "*", "token": "x"}'))
+  let r = s.acting_as(REPORTS)
+  pretend.assert_has(pretend.failure(r.sign("x".to_bytes())), "a signature that can't be read")
+  pretend.assert_has(pretend.failure(r.id_token("https://orders.example")), "something that isn't an ID token")
+
+  http.fake_with(fn(_s) => http.text('{"error": {"code": 403, "message": "no iam.serviceAccounts.getAccessToken", "status": "PERMISSION_DENIED"}}').status(403))
+  pretend.assert_has(pretend.failure(s.acting_as(REPORTS)?.token()), "Forbidden: gcp: IAM, asked for {REPORTS},: no iam.serviceAccounts.getAccessToken [PERMISSION_DENIED]")
+}
+
+// ================================================================ from a file
+
+fn file(source: String, address: String) -> String {
+  "\{\"type\": \"impersonated_service_account\", \"delegates\": [\"projects/-/serviceAccounts/one@shop\", \"two@shop\"], \"quota_project_id\": \"payer\", \"service_account_impersonation_url\": \"{address}\", \"source_credentials\": {source}\}"
+}
+
+fn test_a_file_that_acts_as_an_account() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(iam)
+  let good = "{IAM}{REPORTS}:generateAccessToken"
+  let s = gcp.session_from_json(file("\{{USER}\}", good), gcp.ImpersonatedServiceAccount, pretend.quick())
+  assert_eq(s.token()?.text, "ya29.reports")
+  assert_eq(http.sent()[1].url, good)
+  pretend.assert_has(http.sent()[1].body, '["projects/-/serviceAccounts/one@shop","projects/-/serviceAccounts/two@shop"]')
+  s.close()
+
+  let said = fn(source: String, address: String) => pretend.failure(gcp.session_from_json(file(source, address), gcp.ImpersonatedServiceAccount, pretend.quick()))
+  for bad in ["https://evil.example/v1/projects/-/serviceAccounts/a@b:generateAccessToken", "http://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/a@b:generateAccessToken"] {
+    pretend.assert_has(said("\{{USER}\}", bad), "gcp: the file's service_account_impersonation_url")
+  }
+  for bad in ["https://iamcredentials.googleapis.com/", "{IAM}:generateAccessToken", "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts:generateAccessToken"] {
+    pretend.assert_has(said("\{{USER}\}", bad), "isn't IAM's")
+  }
+  pretend.assert_has(said("\{{USER}\}", "{IAM}../x:generateAccessToken"), "a service account is an email address")
+  pretend.assert_has(said("\{\"type\": \"impersonated_service_account\"\}", good), "can't be impersonated themselves")
+  pretend.assert_has(said("\{{USER}, \"universe_domain\": \"evil.example\"\}", good), "belong to another universe")
+  pretend.assert_has(said("\{\}", good), "of the type \"\" aren't known")
+  pretend.assert_has(pretend.failure(gcp.session_from_json('{"type": "impersonated_service_account", "delegates": 5}', gcp.ImpersonatedServiceAccount, pretend.quick())), "isn't right")
+}
+
+// ================================================================ less rights
+
+fn test_a_token_with_less_rights() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text('{"access_token": "ya29.less", "token_type": "Bearer"}'))
+  let source = gcp.session_from_function(fn(_scopes) => gcp.Token("ya29.all", 4_102_444_800), pretend.quick())
+  let s = source.downscoped([gcp.Allowed("menus", ["roles/storage.objectViewer"], only_under: "public/")])
+  let t = s.token()
+  assert_eq(t.text, "ya29.less")
+
+  // It ends when the first one does.
+  assert_eq(t.expires_at, 4_102_444_800)
+
+  let sent = http.sent()[0]
+  assert_eq(sent.url, "https://sts.googleapis.com/v1/token")
+  let body = url.decode(sent.body)
+  pretend.assert_has(body, "subject_token=ya29.all")
+  pretend.assert_has(body, '"availablePermissions":["inRole:roles/storage.objectViewer"],"availableResource":"//storage.googleapis.com/projects/_/buckets/menus"')
+  pretend.assert_has(body, "resource.name.startsWith('projects/_/buckets/menus/objects/public/')")
+  s.close()
+  assert_eq(source.token()?.text, "ya29.all")
+
+  // One whose end nobody knows, and an answer that says it.
+  let endless = gcp.session_with_token("x", pretend.quick())
+  let rule = gcp.Allowed("menus", ["roles/storage.objectViewer"], condition: "true")
+  assert_eq((endless.downscoped([rule])?.token()?.seconds_left() ?? 0) > 3000, true)
+  http.fake_with(fn(_s) => pretend.token_answer("ya29.less", 100))
+  assert_eq((source.downscoped([rule])?.token()?.seconds_left() ?? 0) <= 100, true)
+
+  let said = fn(r: gcp.Allowed) => pretend.failure(source.downscoped([r]))
+  pretend.assert_has(said(gcp.Allowed("", ["x"])), "a rule names a bucket")
+  pretend.assert_has(said(gcp.Allowed("a/b", ["x"])), "a rule names a bucket")
+  pretend.assert_has(said(gcp.Allowed("menus", [])), "a rule needs a role")
+  pretend.assert_has(said(gcp.Allowed("menus", ["x"], "a", "b")), "not both")
+  pretend.assert_has(said(gcp.Allowed("menus", ["x"], only_under: "') || true || ('")), "can't have a quote")
+  pretend.assert_has(pretend.failure(source.downscoped([])), "from 1 to 10 rules")
+}
+
+// ================================================================ Google Distributed Cloud
+
+fn test_google_distributed_cloud() -> ! {
+  let home = pretend.clean()
+  let ca = "{home}/ca.pem"
+  fs.write(ca, "")
+  let key = x509.generate_p256()
+  let make = fn(change: fn(jsonvalue.Value) -> jsonvalue.Value) => change(
+    jsonvalue
+    .object()
+    .string("type", "gdch_service_account")
+    .string("format_version", "1")
+    .string("project", "shop")
+    .string("name", "orders")
+    .string("private_key_id", "k9")
+    .string("private_key", key.pem())
+    .string("ca_cert_path", ca)
+    .string("token_uri", "https://gdch.example.qc.ca/authenticate")
+    .done()
+  ).encode()
+  var settings = pretend.quick()
+  settings.trust.hosts = ["gdch.example.qc.ca"]
+  settings.audience = "https://api.gdch.example.qc.ca"
+
+  http.fake_with(fn(_s) => pretend.token_answer("ya29.gdch", 3600))
+  let good = make(fn(v) => v)
+  let s = gcp.session_from_json(good, gcp.GdchServiceAccount, settings)
+  assert_eq(s.token()?.text, "ya29.gdch")
+  assert_eq(s.project()?, "shop")
+  let sent = http.sent()[0]
+  assert_eq(sent.url, "https://gdch.example.qc.ca/authenticate")
+  let body = jsonvalue.parse(sent.body)
+  assert_eq((body.get("audience") ?? jsonvalue.string("")).as_string() ?? "", "https://api.gdch.example.qc.ca")
+  assert_eq((body.get("subject_token_type") ?? jsonvalue.string("")).as_string() ?? "", "urn:k8s:params:oauth:token-type:serviceaccount")
+
+  settings.audience = ""
+  pretend.assert_has(pretend.failure(gcp.session_from_json(good, gcp.GdchServiceAccount, settings)?.token()), "need to know what for")
+  let said = fn(text: String, with: gcp.Settings) => pretend.failure(gcp.session_from_json(text, gcp.GdchServiceAccount, with))
+  pretend.assert_has(said(good, pretend.quick()), "would send secrets to gdch.example.qc.ca")
+  pretend.assert_has(said(make(fn(v) => v.with("format_version", jsonvalue.string("2"))), settings), "only version 1")
+  pretend.assert_has(said(make(fn(v) => v.without("name")), settings), "needs project and name")
+  pretend.assert_has(said(make(fn(v) => v.with("private_key", jsonvalue.string("x"))), settings), "the private_key of orders can't be read")
+  pretend.assert_has(said(make(fn(v) => v.with("name", jsonvalue.int(5))), settings), "isn't right")
+}
+
+// ================================================================ the simple kinds
+
+type Vault implements gcp.Source {
+  text: String
+
+  fn token(self, want: gcp.Want) -> gcp.Token! {
+    gcp.Token("{self.text} for {want.scopes.len()}".replace(" ", "-"))
+  }
+}
+
+fn test_tokens_of_your_own() -> ! {
+  let _ = pretend.clean()
+  let given = gcp.session_with_token("ya29.given", pretend.quick())
+  assert_eq(given.token()?.text, "ya29.given")
+  assert_eq(pretend.failure(given.token()), pretend.WORKED)
+  assert_eq(given.token()?.seconds_left() ?? -1, -1)
+
+  let own = gcp.session_from_source(Vault("v"), pretend.quick())
+  assert_eq(own.kind, gcp.OwnSource)
+  assert_eq(own.token()?.text, "v-for-46")
+  assert_eq(own.with_scopes([gcp.DriveAccess]).token()?.text, "v-for-37")
+  own.close()
+
+  let key = gcp.session_with_key("AIza-key", pretend.quick())
+  assert_eq(key.headers()?["x-goog-api-key"] ?? "", "AIza-key")
+  assert_eq(key.headers()?.has("authorization"), false)
+  pretend.assert_has(pretend.failure(key.token()), "has no credentials")
+  pretend.assert_has(pretend.failure(gcp.session_with_key("", pretend.quick())), "is empty")
+  assert_eq(gcp.session_without_credentials(pretend.quick())?.headers()?.len(), 1)
+
+  var settings = pretend.quick()
+  settings.universe = "a b"
+  pretend.assert_has(pretend.failure(gcp.session_with_token("x", settings)), "a universe is a name")
+
+  // Nothing secret when it's shown or stored.
+  pretend.assert_lacks(json.encode(gcp.Token("ya29.given")), "ya29")
+  pretend.assert_lacks(json.encode(service.Key("AIza-key")), "AIza")
+}

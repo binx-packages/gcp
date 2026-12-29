@@ -1,0 +1,171 @@
+/*
+  program: a token from a program on this computer, which a credentials file names. Off
+  unless the environment has GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1, as in Google's
+  own libraries, and unless the program is trusted (see `Trust`).
+*/
+
+import command
+import core.files
+import core.problems
+import core.settings.{Settings}
+import env
+import federation.shape.{Program}
+import json
+import process
+import tokens.token
+
+let ALLOW = "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES"
+
+// What reading a program's answer may take before it's stopped: about 2 MB of text.
+let MOST_MEMORY = "2 MB"
+
+private type Said {
+  version: Int = 0
+  success: Bool? = none
+  token_type: String = ""
+  #[Sensitive]
+  id_token: String = ""
+  #[Sensitive]
+  saml_response: String = ""
+  expiration_time: Int = 0
+  code: String = ""
+  message: String = ""
+}
+
+// Checks what the file says, when it's read.
+fn check(p: Program) -> ! {
+  // A name alone would be looked up in PATH, where somebody could put another.
+  if not p.command.trim().starts_with("/") {
+    return Invalid("gcp: the file's executable.command begins with the program's whole path, like /usr/local/bin/token")
+  }
+  if p.timeout_millis < 5_000 or p.timeout_millis > 120_000 {
+    return Invalid("gcp: the file's executable.timeout_millis goes from 5000 to 120000, not {p.timeout_millis}")
+  }
+}
+
+/*
+  The token: from the file where the program keeps its last one, while that's good, or
+  from the program. `account` is the service account it's for, "" for none.
+*/
+fn subject_token(p: Program, audience: String, kind: String, account: String, settings: Settings) -> String! {
+  if (env.get(ALLOW) ?? "") != "1" {
+    return Forbidden("gcp: the credentials file wants to run a program: set {ALLOW}=1 to let it")
+  }
+
+  if p.output_file != "" {
+    match kept(p, settings)? {
+      some(token) -> return token
+      none -> {}
+    }
+  }
+
+  let out = run(p, audience, kind, account, settings)
+  let said = read(out, "the program {name_of(p)}")
+  if (said.success ?? false) and p.output_file != "" and said.expiration_time == 0 {
+    return Invalid("gcp: the program {name_of(p)} gave no expiration_time, which it needs to with an output_file")
+  }
+  token_of(said, "the program {name_of(p)}")
+}
+
+private fn name_of(p: Program) -> String {
+  problems.cut(words(p.command)[0])
+}
+
+private fn words(line: String) -> List[String] {
+  var out: List[String] = []
+  for w in line.replace("\t", " ").split(" ") {
+    if w != "" {
+      out.push(w)
+    }
+  }
+  out
+}
+
+// The token the program left in its file. A file that isn't there, is empty, has ended
+// or says that it went wrong means: run the program.
+private fn kept(p: Program, settings: Settings) -> String?! {
+  let text = files.read_limited(p.output_file, "the program's output_file", settings.max_token_answer) catch _ {
+    return none
+  }
+  if text.trim() == "" {
+    return none
+  }
+  let said = read(text, "the program's output_file")
+  let good = (said.success ?? false) and said.expiration_time > token.now()
+  if not good {
+    return none
+  }
+  token_of(said, "the program's output_file")?
+}
+
+private fn read(text: String, what: String) -> Said! {
+  let said: Said = json.decode(text) catch _ {
+    return Invalid("gcp: {what} gave something that isn't the JSON it should be")
+  }
+  if said.version != 1 {
+    return Invalid("gcp: {what} answers in version {said.version}, and only 1 is known")
+  }
+  said
+}
+
+private fn token_of(said: Said, what: String) -> String! {
+  if not (said.success ?? false) {
+    return Unauthorized("gcp: {what} gave no token: {problems.cut(said.message)} [{problems.cut(said.code)}]")
+  }
+  if said.expiration_time != 0 and said.expiration_time <= token.now() {
+    return Unauthorized("gcp: {what} gave a token that has expired")
+  }
+  let text = match said.token_type {
+    "urn:ietf:params:oauth:token-type:jwt", "urn:ietf:params:oauth:token-type:id_token" -> said.id_token
+    "urn:ietf:params:oauth:token-type:saml2" -> said.saml_response
+    _ -> return Invalid("gcp: {what} gave a token of a kind that isn't known")
+  }
+  if text == "" {
+    return Unauthorized("gcp: {what} says it went well, but gave no token")
+  }
+  text
+}
+
+// ================================================================ running it
+
+// In a process of its own, whose memory has a limit: the program can write forever.
+private fn run(p: Program, audience: String, kind: String, account: String, settings: Settings) -> String! {
+  var line = words(p.command)
+  let program = line[0]
+  line.remove_at(0)
+  let most = p.timeout_millis < settings.token_limit_ms ? p.timeout_millis : settings.token_limit_ms
+
+  let c = (
+    command
+    .new(program)
+    .args(line)
+    .within(most)
+    .env("GOOGLE_EXTERNAL_ACCOUNT_AUDIENCE", audience)
+    .env("GOOGLE_EXTERNAL_ACCOUNT_TOKEN_TYPE", kind)
+    .env("GOOGLE_EXTERNAL_ACCOUNT_INTERACTIVE", "0")
+    .env("GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL", account)
+    .env("GOOGLE_EXTERNAL_ACCOUNT_OUTPUT_FILE", p.output_file)
+  )
+  let answer: Channel[String!] = channel(1)
+  spawn limited(c, answer)
+  let late: String! = Unavailable("gcp: the program {name_of(p)} took too long")
+  answer.receive_within(most + 5_000).value() ?? late
+}
+
+private fn limited(c: command.Command, answer: Channel[String!]) {
+  process.share_memory(MOST_MEMORY)
+  let got = output(c)
+  answer.send(got)
+}
+
+private fn output(c: command.Command) -> String! {
+  let out = c.run() catch e {
+    return Unavailable("gcp: the program {c.program} didn't work: {problems.cut(e.message)}")
+  }
+
+  // One that says what went wrong in JSON ends with any code.
+  if out.failed() and out.output().trim() == "" {
+    return Unavailable("gcp: the program {c.program} ended with the code {out.code}")
+  }
+  out.output()
+}

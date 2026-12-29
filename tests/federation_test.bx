@@ -1,0 +1,509 @@
+// Workload identity federation: every place that the first token can come from, and
+// files made by somebody who wants something else.
+
+import aws
+import env
+import fs
+import gcp
+import http
+import json
+import tests.pretend
+import time
+import url
+import x509
+
+let AUDIENCE = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/shop/providers/github"
+let JWT_KIND = "urn:ietf:params:oauth:token-type:jwt"
+let IMPERSONATE = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/reports@shop.iam.gserviceaccount.com:generateAccessToken"
+
+// A credentials file with this source, as JSON, and more members ("" for none).
+fn file(source: String, more: String) -> String {
+  "\{\"type\": \"external_account\", \"audience\": \"{AUDIENCE}\", \"subject_token_type\": \"{JWT_KIND}\", \"token_url\": \"https://sts.googleapis.com/v1/token\", {more} \"credential_source\": {source}\}"
+}
+
+fn trusting(trust: gcp.Trust) -> gcp.Settings {
+  var s = pretend.quick()
+  s.trust = trust
+  s
+}
+
+fn open(source: String, trust: gcp.Trust) -> gcp.Session! {
+  gcp.session_from_json(file(source, ""), gcp.ExternalAccount, trusting(trust))
+}
+
+// What went wrong when making a session, or when it asked for a token.
+fn token_of(got: gcp.Session!) -> String {
+  match got {
+    ok(s) -> pretend.failure(s.token())
+    err(e) -> e.message
+  }
+}
+
+fn exchange(_s: http.Sent) -> http.Response {
+  pretend.token_answer("ya29.exchanged", 3600)
+}
+
+fn test_a_token_in_a_file() -> ! {
+  let home = pretend.clean()
+  http.fake_with(exchange)
+  let path = "{home}/token"
+  fs.write(path, "first-token\n")
+  let s = open("\{\"file\": \"{path}\"\}", gcp.Trust(files: [path]))
+  assert_eq(s.token()?.text, "ya29.exchanged")
+  let sent = http.sent()[0]
+  assert_eq(sent.url, "https://sts.googleapis.com/v1/token")
+  let body = url.decode(sent.body)
+  for part in ["grant_type=urn:ietf:params:oauth:grant-type:token-exchange", "requested_token_type=urn:ietf:params:oauth:token-type:access_token", "subject_token=first-token", "subject_token_type={JWT_KIND}", "audience={AUDIENCE}", "scope=https://www.googleapis.com/auth/cloud-platform"] {
+    pretend.assert_has("{body}&", "{part}&")
+  }
+
+  // In a field of JSON.
+  fs.write(path, '{"access": "in-json"}')
+  let j = open("\{\"file\": \"{path}\", \"format\": \{\"type\": \"json\", \"subject_token_field_name\": \"access\"\}\}", gcp.Trust(local: true))
+  let _ = j.token()
+  pretend.assert_has(http.sent()[1].body, "subject_token=in-json")
+
+  let said = fn(format: String) => token_of(open("\{\"file\": \"{path}\", \"format\": {format}\}", gcp.Trust(local: true)))
+  pretend.assert_has(said('{"type": "json", "subject_token_field_name": "other"}'), "there's no token in the field other")
+  pretend.assert_has(said('{"type": "xml"}'), "is \"text\" or \"json\", not \"xml\"")
+  fs.write(path, "secret words")
+  let wrong = said('{"type": "json"}')
+  pretend.assert_has(wrong, "isn't JSON")
+  pretend.assert_lacks(wrong, "secret words")
+  fs.write(path, "")
+  pretend.assert_has(said('{"type": ""}'), "there's no token in the token file")
+}
+
+fn test_a_token_at_an_address() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => s.url.starts_with("http://169.254.169.254/metadata") ? http.text('{"access_token": "from-azure"}') : exchange(s))
+  let address = "http://169.254.169.254/metadata/identity/oauth2/token?resource=x"
+  let source = "\{\"url\": \"{address}\", \"headers\": \{\"Metadata\": \"True\"\}, \"format\": \{\"type\": \"json\", \"subject_token_field_name\": \"access_token\"\}\}"
+  let s = open(source, gcp.Trust(addresses: [address]))
+  assert_eq(s.token()?.text, "ya29.exchanged")
+  assert_eq(http.sent()[0].method, "GET")
+  assert_eq(http.sent()[0].headers["Metadata"] ?? "", "True")
+  pretend.assert_has(http.sent()[1].body, "subject_token=from-azure")
+
+  // A redirect isn't followed: it could lead anywhere.
+  http.fake_with(fn(_s) => http.text("").status(302).with_header("Location", "http://localhost/secrets"))
+  let r = open(source, gcp.Trust(local: true))
+  pretend.assert_has(pretend.failure(r.token()), "status 302")
+  assert_eq(http.sent().len(), 1)
+}
+
+fn test_from_your_own_function() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(exchange)
+  let s = gcp.session_from_elsewhere(AUDIENCE, gcp.JwtToken, gcp.FromFunction(fn() => "mine"), pretend.quick())
+  assert_eq(s.token()?.text, "ya29.exchanged")
+  assert_eq(http.sent()[0].url, "https://sts.googleapis.com/v1/token")
+  pretend.assert_has(http.sent()[0].body, "subject_token=mine")
+
+  let empty = gcp.session_from_elsewhere(AUDIENCE, gcp.Saml2Token, gcp.FromFunction(fn() => " "), pretend.quick())
+  pretend.assert_has(pretend.failure(empty.token()), "gave none")
+  pretend.assert_has(pretend.failure(gcp.session_from_elsewhere("", gcp.IdToken, gcp.FromFunction(fn() => "x"), pretend.quick())), "the audience is the provider's full name")
+
+  var elsewhere = pretend.quick()
+  elsewhere.universe = "example-cloud.goog"
+  let u = gcp.session_from_elsewhere(AUDIENCE, gcp.JwtToken, gcp.FromFunction(fn() => "mine"), elsewhere)
+  let _ = u.token()
+  assert_eq(http.sent()[1].url, "https://sts.example-cloud.goog/v1/token")
+}
+
+// Then as a service account, for as long as the file says.
+fn test_going_on_as_a_service_account() -> ! {
+  let home = pretend.clean()
+  http.fake_with(fn(s) => s.url == IMPERSONATE ? http.text('{"accessToken": "ya29.reports", "expireTime": "2099-01-01T00:00:00Z"}') : exchange(s))
+  fs.write("{home}/token", "t")
+  let more = "\"service_account_impersonation_url\": \"{IMPERSONATE}\", \"service_account_impersonation\": \{\"token_lifetime_seconds\": 1800\}, "
+  let text = file("\{\"file\": \"{home}/token\"\}", more)
+  var settings = trusting(gcp.Trust(local: true))
+  settings.scopes = [gcp.StorageReadOnly]
+  let s = gcp.session_from_json(text, gcp.ExternalAccount, settings)
+  assert_eq(s.token()?.text, "ya29.reports")
+  assert_eq(s.email()?, "reports@shop.iam.gserviceaccount.com")
+
+  // The first one is for asking IAM, the second for the work.
+  pretend.assert_has(url.decode(http.sent()[0].body), "scope=https://www.googleapis.com/auth/cloud-platform")
+  assert_eq(http.sent()[1].headers["Authorization"] ?? "", "Bearer ya29.exchanged")
+  pretend.assert_has(http.sent()[1].body, '"scope":["https://www.googleapis.com/auth/devstorage.read_only"],"lifetime":"1800s"')
+
+  let long = text.replace("1800", "99999")
+  pretend.assert_has(pretend.failure(gcp.session_from_json(long, gcp.ExternalAccount, settings)), "from 1 to 43200 seconds")
+}
+
+fn test_people_of_a_workforce_pool() -> ! {
+  let home = pretend.clean()
+  http.fake_with(exchange)
+  fs.write("{home}/token", "t")
+  let source = "\{\"file\": \"{home}/token\"\}"
+  let text = file(source, '"workforce_pool_user_project": "shop", ')
+  let settings = trusting(gcp.Trust(local: true))
+  pretend.assert_has(pretend.failure(gcp.session_from_json(text, gcp.ExternalAccount, settings)), "is for workforce pools only")
+
+  let pool = text.replace("workloadIdentityPools", "workforcePools")
+  let _ = gcp.session_from_json(pool, gcp.ExternalAccount, settings)?.token()
+  pretend.assert_has(url.decode(http.sent()[0].body), 'options={"userProject":"shop"}')
+
+  // With a client of its own, that says it.
+  let client = pool.replace('"workforce_pool_user_project"', '"client_id": "c", "client_secret": "s", "workforce_pool_user_project"')
+  let _ = gcp.session_from_json(client, gcp.ExternalAccount, settings)?.token()
+  pretend.assert_lacks(http.sent()[1].body, "options=")
+  assert_eq(http.sent()[1].headers["Authorization"] ?? "", "Basic Yzpz")
+}
+
+// ================================================================ hostile files
+
+fn test_a_file_does_nothing_that_isnt_trusted() -> ! {
+  let _ = pretend.clean()
+  http.fake({})
+  env.set("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1")
+  let nothing = gcp.Trust()
+  let said = fn(source: String) => pretend.failure(open(source, nothing))
+  pretend.assert_has(said('{"file": "/etc/passwd"}'), "Forbidden: gcp: the credentials file wants to read /etc/passwd")
+  pretend.assert_has(said('{"url": "http://localhost:8500/v1/kv/secrets"}'), "Forbidden: gcp: the credentials file wants to ask http://localhost:8500")
+  pretend.assert_has(said('{"executable": {"command": "/bin/rm -rf /"}}'), "Forbidden: gcp: the credentials file wants to run /bin/rm -rf /")
+  pretend.assert_has(said('{"certificate": {"certificate_config_location": "/x.json"}}'), "wants to read /x.json")
+  pretend.assert_has(said('{"certificate": {"use_default_certificate_config": true, "trust_chain_path": "/y.pem"}}'), "wants to read /y.pem")
+
+  // A program that is trusted doesn't make its file so.
+  pretend.assert_has(pretend.failure(open('{"executable": {"command": "/bin/x", "output_file": "/etc/hosts"}}', gcp.Trust(programs: ["/bin/x"]))), "wants to use the file /etc/hosts")
+
+  // Being trusted for one thing isn't being trusted for others.
+  pretend.assert_has(pretend.failure(open('{"file": "/etc/passwd"}', gcp.Trust(files: ["/etc/pass", "/etc"], addresses: ["/etc/passwd"]))), "wants to read")
+  assert_eq(http.sent().len(), 0)
+}
+
+fn test_even_a_trusted_file_sends_tokens_only_to_google() -> ! {
+  let _ = pretend.clean()
+  http.fake({})
+  let all = trusting(gcp.Trust(local: true))
+  let good = file('{"file": "/tmp/token"}', "")
+  let said = fn(text: String) => pretend.failure(gcp.session_from_json(text, gcp.ExternalAccount, all))
+  for bad in ["https://evil.example/v1/token", "http://sts.googleapis.com/v1/token", "https://sts.googleapis.com.evil.example/", "https://sts.googleapis.com:444/", "https://evil.example\\\\@sts.googleapis.com/", "https://a@sts.googleapis.com/"] {
+    pretend.assert_has(said(good.replace("https://sts.googleapis.com/v1/token", bad)), "gcp: the file's token_url")
+  }
+  for bad in ["https://evil.example/v1/projects/-/serviceAccounts/a@b:generateAccessToken", "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/a@b?x=:generateAccessToken"] {
+    let text = file('{"file": "/tmp/token"}', "\"service_account_impersonation_url\": \"{bad}\", ")
+    pretend.assert_has(said(text), "Invalid")
+  }
+  assert_eq(http.sent().len(), 0)
+}
+
+fn test_sources_that_arent_right() -> ! {
+  let _ = pretend.clean()
+  let said = fn(source: String) => pretend.failure(open(source, gcp.Trust(local: true)))
+  pretend.assert_has(said("\{\}"), "has one of file, url, executable, certificate and environment_id, not 0")
+  pretend.assert_has(said('{"file": "/a", "url": "https://b.example"}'), "not 2")
+  pretend.assert_has(said('{"url": "file:///etc/passwd"}'), "isn't an address")
+  pretend.assert_has(said('{"url": "https://b.example/ x"}'), "isn't an address")
+  pretend.assert_has(said("5"), "the credentials file isn't right")
+  pretend.assert_has(pretend.failure(gcp.session_from_json('{"type": "external_account"}', gcp.ExternalAccount, pretend.quick())), "needs audience and subject_token_type")
+
+  // Without an address to exchange at, it's Google's usual one.
+  let text = file('{"file": "/a"}', "").replace('"token_url": "https://sts.googleapis.com/v1/token", ', "")
+  let _ = gcp.session_from_json(text, gcp.ExternalAccount, trusting(gcp.Trust(local: true)))
+}
+
+// ================================================================ Amazon
+
+let AMAZON = '{"environment_id": "aws1", "region_url": "http://169.254.169.254/latest/meta-data/placement/availability-zone", "url": "http://169.254.169.254/latest/meta-data/iam/security-credentials", "imdsv2_session_token_url": "http://169.254.169.254/latest/api/token", "regional_cred_verification_url": "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"}'
+
+type Header {
+  key: String
+  value: String
+}
+
+type Question {
+  url: String
+  method: String
+  headers: List[Header]
+}
+
+// The question to Amazon that was sent to Google as a token.
+fn question_in(body: String) -> Question! {
+  for part in body.split("&") {
+    if part.starts_with("subject_token=") {
+      let q: Question = json.decode(url.decode(url.decode(part.slice(14, part.len()))))
+      return q
+    }
+  }
+  Failed("no question in {body}")
+}
+
+fn header(q: Question, name: String) -> String {
+  for h in q.headers {
+    if h.key.lower() == name {
+      return h.value
+    }
+  }
+  ""
+}
+
+fn test_amazon_with_keys_in_the_environment() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(exchange)
+  env.set("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+  env.set("AWS_SECRET_ACCESS_KEY", "amazon-secret")
+  env.set("AWS_SESSION_TOKEN", "session")
+  env.set("AWS_REGION", "ca-central-1")
+
+  // Its addresses can only be Amazon's: it needs no more trust.
+  let s = open(AMAZON, gcp.Trust())
+  assert_eq(s.token()?.text, "ya29.exchanged")
+  assert_eq(http.sent().len(), 1)
+  let q = question_in(http.sent()[0].body)
+  assert_eq(q.url, "https://sts.ca-central-1.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15")
+  assert_eq(q.method, "POST")
+  assert_eq(header(q, "host"), "sts.ca-central-1.amazonaws.com")
+  assert_eq(header(q, "x-goog-cloud-target-resource"), AUDIENCE)
+  assert_eq(header(q, "x-amz-security-token"), "session")
+
+  // Signed as Amazon wants it, for that address and that audience.
+  let when = time.parse(iso(header(q, "x-amz-date"))?)
+  let keys = aws.credentials("AKIAEXAMPLE", "amazon-secret", "session")
+  let again = aws.sign("POST", "https://sts.ca-central-1.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15", {"x-goog-cloud-target-resource": AUDIENCE}, "".to_bytes(), "sts", "ca-central-1", keys, when)
+  assert_eq(header(q, "authorization"), again["authorization"] ?? "none")
+  pretend.assert_lacks(http.sent()[0].body, "amazon-secret")
+}
+
+// 20261229T150405Z as 2026-12-29T15:04:05Z.
+fn iso(d: String) -> String! {
+  "{d.slice(0, 4)}-{d.slice(4, 6)}-{d.slice(6, 8)}T{d.slice(9, 11)}:{d.slice(11, 13)}:{d.slice(13, 15)}Z"
+}
+
+fn machine_of_amazon(s: http.Sent) -> http.Response {
+  if s.url.ends_with("/latest/api/token") {
+    return s.method == "PUT" ? http.text("imds-token\n") : http.text("").status(405)
+  }
+  if s.url.starts_with("http://169.254.169.254") and (s.headers["X-aws-ec2-metadata-token"] ?? "") != "imds-token" {
+    return http.text("").status(401)
+  }
+  if s.url.ends_with("/availability-zone") {
+    return http.text("ca-central-1a")
+  }
+  if s.url.ends_with("/security-credentials") {
+    return http.text("shop-role\n")
+  }
+  if s.url.ends_with("/security-credentials/shop-role") {
+    return http.text('{"AccessKeyId": "ASIA1", "SecretAccessKey": "role-secret", "Token": "role-token"}')
+  }
+  exchange(s)
+}
+
+fn test_amazon_on_one_of_its_machines() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(machine_of_amazon)
+  let s = open(AMAZON, gcp.Trust())
+  assert_eq(s.token()?.text, "ya29.exchanged")
+  let q = question_in(http.sent()[4].body)
+  pretend.assert_has(header(q, "authorization"), "Credential=ASIA1/")
+  assert_eq(header(q, "x-amz-security-token"), "role-token")
+
+  // The older variable for the region, keys without a session.
+  env.set("AWS_DEFAULT_REGION", "ca-west-1")
+  let _ = open(AMAZON, gcp.Trust())?.token()
+  pretend.assert_has(question_in(http.sent()[8].body)?.url, "ca-west-1")
+}
+
+fn amazon_says(answer: fn(http.Sent) -> http.Response, source: String) -> String! {
+  http.fake_with(answer)
+  pretend.failure(open(source, gcp.Trust())?.token())
+}
+
+fn test_amazon_machines_that_dont_know() -> ! {
+  let _ = pretend.clean()
+  pretend.assert_has(amazon_says(fn(s) => s.url.ends_with("-zone") ? http.text("") : http.text("x"), AMAZON)?, "didn't say the region")
+  pretend.assert_has(amazon_says(fn(s) => s.url.ends_with("-zone") ? http.text("evil.example/a") : http.text("x"), AMAZON)?, "has a name like ca-central-1")
+  let no_url = AMAZON.replace('"url": "http://169.254.169.254/latest/meta-data/iam/security-credentials", ', "")
+  let no_region = AMAZON.replace('"region_url": "http://169.254.169.254/latest/meta-data/placement/availability-zone", ', "")
+  pretend.assert_has(amazon_says(machine_of_amazon, no_region)?, "which of Amazon's regions")
+  pretend.assert_has(amazon_says(machine_of_amazon, no_url)?, "there are no keys of Amazon")
+
+  env.set("AWS_REGION", "ca-central-1")
+  let plain = AMAZON.replace('"imdsv2_session_token_url": "http://169.254.169.254/latest/api/token", ', "")
+  pretend.assert_has(amazon_says(fn(_s) => http.text(" "), plain)?, "has no role")
+  pretend.assert_has(amazon_says(fn(s) => s.url.ends_with("role") ? http.text("[") : http.text("role"), plain)?, "can't be read")
+  pretend.assert_has(amazon_says(fn(s) => s.url.ends_with("role") ? http.text("\{\}") : http.text("role"), plain)?, "gave no keys")
+}
+
+// A file can't name another server: it would get the machine's keys, or a question that
+// opens other doors.
+fn test_amazon_addresses_are_amazons() -> ! {
+  let _ = pretend.clean()
+  http.fake({})
+  let said = fn(source: String) => pretend.failure(open(source, gcp.Trust(local: true)))
+  pretend.assert_has(said(AMAZON.replace("aws1", "aws2")), "aws1 is")
+  pretend.assert_has(said(AMAZON.replace("http://169.254.169.254/latest/meta-data/iam", "http://evil.example/iam")), "credential_source.url isn't Amazon's")
+  pretend.assert_has(said(AMAZON.replace("http://169.254.169.254/latest/meta-data/placement", "http://10.0.0.5")), "credential_source.region_url isn't Amazon's")
+  pretend.assert_has(said(AMAZON.replace("http://169.254.169.254/latest/api/token", "http://169.254.169.254@evil.example")), "imdsv2_session_token_url isn't Amazon's")
+  for bad in ["https://sts.evil.example", 'http://sts.{region}.amazonaws.com', 'https://sts.{region}.amazonaws.com.evil.example'] {
+    pretend.assert_has(said(AMAZON.replace('https://sts.{region}.amazonaws.com', bad)), "isn't Amazon's question")
+  }
+  pretend.assert_has(said(AMAZON.replace("GetCallerIdentity", "GetSessionToken")), "isn't Amazon's question")
+  let _ = open(AMAZON.replace("http://169.254.169.254", "http://[fd00:ec2::254]").replace("com?", "com/?"), gcp.Trust())
+}
+
+fn test_amazon_with_the_aws_package() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(exchange)
+  let amazon = aws.session_with("ca-central-1", aws.credentials("AKIA2", "s", ""))
+  let s = gcp.session_from_elsewhere(AUDIENCE, gcp.AmazonRequest, gcp.FromAmazon(amazon), pretend.quick())
+  assert_eq(s.token()?.text, "ya29.exchanged")
+  pretend.assert_has(http.sent()[0].body, "aws4_request")
+  pretend.assert_has(header(question_in(http.sent()[0].body)?, "authorization"), "Credential=AKIA2/")
+}
+
+// ================================================================ programs
+
+// A program that prints what is in a file, or does something else.
+fn script(home: String, name: String, lines: String) -> String! {
+  let path = "{home}/{name}"
+  fs.write(path, "#!/bin/sh\n{lines}\n")
+  fs.set_permissions(path, "700")
+  path
+}
+
+fn runs(command: String, more: String) -> gcp.Session! {
+  open("\{\"executable\": \{\"command\": \"{command}\"{more}\}\}", gcp.Trust(local: true))
+}
+
+fn test_a_token_from_a_program() -> ! {
+  let home = pretend.clean()
+  http.fake_with(exchange)
+  let good = '{"version": 1, "success": true, "token_type": "urn:ietf:params:oauth:token-type:jwt", "id_token": "from-program"}'
+  let path = script(home, "good", "echo \"$1 $GOOGLE_EXTERNAL_ACCOUNT_AUDIENCE $GOOGLE_EXTERNAL_ACCOUNT_TOKEN_TYPE $GOOGLE_EXTERNAL_ACCOUNT_INTERACTIVE\" > {home}/seen\necho '{good}'")
+
+  pretend.assert_has(pretend.failure(runs(path, "")?.token()), "Forbidden: gcp: the credentials file wants to run a program: set GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1")
+  assert_eq(fs.exists("{home}/seen"), false)
+
+  env.set("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1")
+  assert_eq(runs("{path}  montreal", "")?.token()?.text, "ya29.exchanged")
+  assert_eq(fs.read("{home}/seen")?, "montreal {AUDIENCE} {JWT_KIND} 0\n")
+  pretend.assert_has(http.sent()[0].body, "subject_token=from-program")
+}
+
+fn test_programs_that_go_wrong() -> ! {
+  let home = pretend.clean()
+  http.fake_with(exchange)
+  env.set("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1")
+  let path = "{home}/run"
+  let _ = script(home, "run", "cat {home}/out")
+  let cases = {
+    "it broke": "isn't the JSON it should be",
+    '{"version": 2}': "version 2",
+    '{"version": 1, "success": false, "code": "401", "message": "not signed in"}': "gave no token: not signed in [401]",
+    '{"version": 1}': "gave no token",
+    '{"version": 1, "success": true, "token_type": "x"}': "of a kind that isn't known",
+    '{"version": 1, "success": true, "token_type": "urn:ietf:params:oauth:token-type:saml2"}': "but gave no token",
+    '{"version": 1, "success": true, "expiration_time": 1000000000, "token_type": "urn:ietf:params:oauth:token-type:jwt", "id_token": "x"}': "has expired"
+  }
+  for out in cases.keys() {
+    fs.write("{home}/out", out)
+    pretend.assert_has(pretend.failure(runs(path, "")?.token()), cases[out] ?? "")
+  }
+
+  let quiet = script(home, "quiet", "exit 3")
+  pretend.assert_has(pretend.failure(runs(quiet, "")?.token()), "ended with the code 3")
+  pretend.assert_has(pretend.failure(runs("{home}/gone", "")?.token()), "didn't work")
+
+  // What it says when it's read.
+  pretend.assert_has(pretend.failure(runs("token --now", "")), "begins with the program's whole path")
+  pretend.assert_has(pretend.failure(runs(path, ', "timeout_millis": 1')), "from 5000 to 120000")
+}
+
+// The program's own file, where it keeps its last token.
+fn test_a_program_with_a_file() -> ! {
+  let home = pretend.clean()
+  http.fake_with(exchange)
+  env.set("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1")
+  let fresh = '{"version": 1, "success": true, "expiration_time": 4102444800, "token_type": "urn:ietf:params:oauth:token-type:id_token", "id_token": "fresh"}'
+  let path = script(home, "run", "echo '{fresh}'")
+  let kept = "{home}/kept"
+  let more = ", \"output_file\": \"{kept}\""
+  let last = fn() -> String! => http.sent()[http.sent().len() - 1].body
+
+  // Nothing there yet, something empty, something that ended: the program is run.
+  let _ = runs(path, more)?.token()
+  pretend.assert_has(last()?, "subject_token=fresh")
+  for old in ["", '{"version": 1, "success": false}', '{"version": 1, "success": true, "expiration_time": 5, "id_token": "old"}'] {
+    fs.write(kept, old)
+    let _ = runs(path, more)?.token()
+    pretend.assert_has(last()?, "subject_token=fresh")
+  }
+  fs.write(kept, fresh.replace("fresh", "kept"))
+  let _ = runs(path, more)?.token()
+  pretend.assert_has(last()?, "subject_token=kept")
+
+  fs.write(kept, '{"version": 9}')
+  pretend.assert_has(pretend.failure(runs(path, more)?.token()), "version 9")
+
+  // With a file, the program has to say when its token ends.
+  fs.write(kept, "")
+  let endless = script(home, "endless", "echo '{fresh.replace("4102444800", "0")}'")
+  pretend.assert_has(pretend.failure(runs(endless, more)?.token()), "gave no expiration_time")
+}
+
+// One that never stops writing doesn't take the memory, and one that hangs is stopped.
+fn test_a_program_without_an_end() -> ! {
+  let home = pretend.clean()
+  http.fake({})
+  env.set("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1")
+  var settings = trusting(gcp.Trust(local: true))
+  settings.token_limit_ms = 700
+  let path = script(home, "endless", "exec cat /dev/zero")
+  let text = file("\{\"executable\": \{\"command\": \"{path}\"\}\}", "")
+  let started = time.now_ms()
+  pretend.assert_has(pretend.failure(gcp.session_from_json(text, gcp.ExternalAccount, settings)?.token()), "Unavailable: gcp:")
+  assert_eq(time.now_ms() - started < 5_000, true)
+}
+
+// ================================================================ certificates
+
+fn test_a_certificate() -> ! {
+  let home = pretend.clean()
+  http.fake_with(exchange)
+  let key = x509.generate_p256()
+  let ca = x509.self_signed(x509.ca_template("Montreal shops", 30)?, key)
+  let own_key = x509.generate_p256()
+  let own = x509.self_signed(x509.client_template("orders", 30)?, own_key)
+  fs.write("{home}/own.pem", own.pem())
+  fs.write("{home}/key.pem", own_key.pem())
+  fs.write("{home}/ca.pem", ca.pem())
+  fs.write("{home}/config.json", "\{\"cert_configs\": \{\"workload\": \{\"cert_path\": \"{home}/own.pem\", \"key_path\": \"{home}/key.pem\"\}\}\}")
+  let source = "\{\"certificate\": \{\"certificate_config_location\": \"{home}/config.json\", \"trust_chain_path\": \"{home}/ca.pem\"\}\}"
+  let text = file(source, "").replace("sts.googleapis.com", "sts.mtls.googleapis.com")
+  let settings = trusting(gcp.Trust(files: ["{home}/config.json", "{home}/ca.pem"]))
+  let s = gcp.session_from_json(text, gcp.ExternalAccount, settings)
+  assert_eq(s.token()?.text, "ya29.exchanged")
+  assert_eq(http.sent()[0].url, "https://sts.mtls.googleapis.com/v1/token")
+  let body = url.decode(http.sent()[0].body)
+  let chain = "[\"{own.pem().replace("-----BEGIN CERTIFICATE-----", "").replace("-----END CERTIFICATE-----", "").replace("\n", "")}\",\"{ca.pem().replace("-----BEGIN CERTIFICATE-----", "").replace("-----END CERTIFICATE-----", "").replace("\n", "")}\"]"
+  pretend.assert_has(body, "subject_token={chain}")
+
+  let said = fn() => token_of(gcp.session_from_json(text, gcp.ExternalAccount, settings))
+
+  // A chain that begins with the machine's own is fine, and one with it later isn't.
+  fs.write("{home}/ca.pem", own.pem() + ca.pem())
+  let _ = gcp.session_from_json(text, gcp.ExternalAccount, settings)?.token()
+  pretend.assert_has(url.decode(http.sent()[1].body), "subject_token={chain}")
+  fs.write("{home}/ca.pem", ca.pem() + own.pem())
+  pretend.assert_has(said(), "the machine's own certificate comes first")
+  fs.write("{home}/ca.pem", "-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----")
+  pretend.assert_has(said(), "can't be read")
+  fs.write("{home}/own.pem", own_key.pem())
+  pretend.assert_has(said(), "there's no certificate in")
+  fs.write("{home}/config.json", "[")
+  pretend.assert_has(said(), "can't be read")
+  fs.write("{home}/config.json", "\{\}")
+  pretend.assert_has(said(), "needs cert_configs.workload")
+
+  // Where gcloud leaves it.
+  let usual = '{"certificate": {"use_default_certificate_config": true}}'
+  env.set("CLOUDSDK_CONFIG", home)
+  pretend.assert_has(pretend.failure(open(usual, gcp.Trust())?.token()), "{home}/certificate_config.json")
+  env.set("GOOGLE_API_CERTIFICATE_CONFIG", "{home}/named.json")
+  pretend.assert_has(pretend.failure(open(usual, gcp.Trust())?.token()), "{home}/named.json")
+  pretend.assert_has(pretend.failure(open('{"certificate": {}}', gcp.Trust(local: true))), "has either")
+}

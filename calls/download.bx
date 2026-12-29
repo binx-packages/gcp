@@ -1,0 +1,321 @@
+/*
+  download: a file of any size, without having it in memory.
+
+    let got = storage.download('/storage/v1/b/menus/o/carte.pdf').save("carte.pdf")
+
+  A first request gets the first piece, and says how large the rest is and which version
+  it is. A second gets the rest, as it comes. When the connection drops, the next one
+  goes on from there, in the same version.
+*/
+
+import calls.content
+import calls.request
+import calls.session
+import fs
+import gzip
+import http
+import retry
+import shared
+
+type Download {
+  private request: request.Request
+  private from: Int = 0
+
+  // The last byte wanted, -1 for all.
+  private last: Int = -1
+  private first: Int = 1_048_576
+  private tell: (fn(Int, Int?))? = none
+
+  // ================================================================ what
+
+  fn query(self, name: String, value: String) -> Download {
+    var d = self
+    d.request = self.request.query(name, value)
+    d
+  }
+
+  fn header(self, name: String, value: String) -> Download {
+    var d = self
+    d.request = self.request.header(name, value)
+    d
+  }
+
+  // Only a part: from this byte (0 is the first)...
+  fn from_byte(self, n: Int) -> Download {
+    var d = self
+    d.from = n > 0 ? n : 0
+    d
+  }
+
+  // ...to this one, which comes too.
+  fn to_byte(self, n: Int) -> Download {
+    var d = self
+    d.last = n
+    d
+  }
+
+  // How much the first request asks for (1 MB): that much is in memory. Anything smaller
+  // takes one request.
+  fn first_piece(self, bytes: Int) -> Download {
+    var d = self
+    d.first = bytes > 0 ? bytes : 1
+    d
+  }
+
+  // Calls `tell` with the bytes that came until now, and all of them when that's known.
+  fn progress(self, tell: fn(Int, Int?)) -> Download {
+    var d = self
+    d.tell = tell
+    d
+  }
+
+  // ================================================================ getting it
+
+  /*
+    Writes it to a file. `path` has it only once it's complete and its checksum is good;
+    until then it's in a file beside it, whose name ends in .part.
+  */
+  fn save(self, path: String) -> Downloaded! {
+    let part = "{path}.part"
+    let f = fs.create(part)
+    let got: Downloaded! = self.each_part(fn(data) => f.write_block(data))
+    let closed: ! = f.close()
+    match got {
+      ok(d) -> {
+        closed?
+        fs.rename(part, path)
+        d
+      }
+      err(e) -> {
+        fs.remove(part) catch _ {}
+        return e
+      }
+    }
+  }
+
+  // All of it, in memory, up to the settings' `max_answer`.
+  fn bytes(self) -> Bytes! {
+    let r = request.as_file(self.request.header("range", range(self.from, self.last))).send() catch e {
+      return self.empty_or(e)
+    }
+    let about = about(r)
+    let data = r.body.to_bytes()
+    if r.code != 206 and (self.from > 0 or self.last >= 0) {
+      return no_parts(self.request.service.name)
+    }
+    let taken = Taken(shared.number(data.len()), shared.number(gzip.crc32c(data, 0)), shared.number(0))
+    let _ = self.finished(about, taken)
+    data
+  }
+
+  /*
+    Calls `give` with each piece, in order. When `give` fails, the download stops with
+    that failure. The checksum is known only at the end: a failure there means that what
+    was given isn't good.
+  */
+  fn each_part(self, give: fn(Bytes) -> !) -> Downloaded! {
+    let taken = Taken(shared.number(0), shared.number(0), shared.number(0), self.tell)
+
+    // The first piece, in memory: what it says is checked before anybody gets it.
+    let head = self.head()
+    if head.unknown {
+      // This server doesn't give parts: everything at once, and no second chance.
+      if self.from > 0 or self.last >= 0 {
+        return no_parts(self.request.service.name)
+      }
+      let r = request.streamed(self.request, fn(data) => taken.take(data, none, give)).attempt()
+      return self.finished(about(r), taken)
+    }
+    taken.take(head.piece, head.about.size, give)
+
+    // The rest, from where it is each time.
+    if self.from + head.piece.len() < head.end {
+      let policy = session.policy_of(self.request.service.session)
+      let _ = policy.run(fn() => self.rest(head, taken, give))
+    }
+    self.finished(head.about, taken)
+  }
+
+  // ---------------------------------------------------------------- steps
+
+  private fn head(self) -> Head! {
+    let name = self.request.service.name
+    let up_to = self.from + self.first - 1
+    let last = self.last >= 0 and self.last < up_to ? self.last : up_to
+    let r = request.limited(self.request.header("range", range(self.from, last)), self.first).send() catch Invalid(e) {
+      // Larger than what was asked for: it doesn't know about parts.
+      if not e.fields.has("status") {
+        return Head(unknown: true)
+      }
+      let nothing = self.empty_or(e)
+      return Head(nothing)
+    }
+
+    let data = r.body.to_bytes()
+    var about = about(r)
+    if r.code != 206 {
+      if self.from > 0 or self.last >= 0 {
+        return no_parts(name)
+      }
+      return Head(data, about, end: data.len())
+    }
+
+    // "bytes 0-1048575/52428800"
+    let part = part_of(r)
+    if part.first != self.from or part.last - part.first + 1 != data.len() {
+      return Failed("gcp: {name}: this isn't the part of the file that was asked for")
+    }
+    about.size = part.total
+    let end = self.last >= 0 and self.last + 1 < part.total ? self.last + 1 : part.total
+    Head(data, about, end: end)
+  }
+
+  private fn rest(self, head: Head, taken: Taken, give: fn(Bytes) -> !) -> Int! {
+    let name = self.request.service.name
+    let at = self.from + taken.count.get()
+    if at >= head.end {
+      return at
+    }
+
+    // The same version as the first piece.
+    var ask = self.request.header("range", range(at, head.end - 1))
+    if head.about.generation != "" {
+      ask = ask.query("generation", head.about.generation)
+    } else if head.about.etag != "" and not head.about.etag.starts_with("W/") {
+      ask = ask.if_match(head.about.etag)
+    }
+
+    let r = request.streamed(ask, fn(data) => taken.take(data, head.about.size, give)).attempt() catch e {
+      // What the program's own function said isn't tried again.
+      if taken.refused.get() == 1 {
+        return retry.give_up(e)
+      }
+      return e
+    }
+    if r.code != 206 or part_of(r).first != at {
+      return retry.give_up(Failed("gcp: {name}: this isn't the part of the file that was asked for"))
+    }
+    if self.from + taken.count.get() != head.end {
+      return Unavailable("gcp: {name}: the file ended before its end")
+    }
+    head.end
+  }
+
+  // An empty file has no first byte: 416 is its answer.
+  private fn empty_or(self, e: Error) -> Bytes! {
+    if (e.fields["status"] ?? "") == "416" and self.from == 0 {
+      return "".to_bytes()
+    }
+    return e
+  }
+
+  private fn finished(self, about: Downloaded, taken: Taken) -> Downloaded! {
+    var d = about
+    let whole = self.from == 0 and self.last < 0
+    d.bytes = taken.count.get()
+    d.checked = whole and d.crc32c != ""
+    if d.checked and d.crc32c != content.sum_text(taken.sum.get()) {
+      return Failed("gcp: {self.request.service.name}: what arrived isn't what's there (its checksum is another)", {"code": "CHECKSUM"})
+    }
+    d
+  }
+}
+
+fn of(request: request.Request) -> Download {
+  Download(request)
+}
+
+type Downloaded {
+  // How many bytes came.
+  bytes: Int = 0
+
+  // How large the file is, `none` when nobody said.
+  size: Int? = none
+  content_type: String = ""
+  etag: String = ""
+
+  // Storage's number of this version.
+  generation: String = ""
+
+  // Google's checksum, in base64, "" when there's none, and whether it was compared.
+  crc32c: String = ""
+  checked: Bool = false
+}
+
+private type Head {
+  piece: Bytes = "".to_bytes()
+  about: Downloaded = Downloaded()
+  unknown: Bool = false
+
+  // Where the wanted part ends: the first byte that isn't.
+  end: Int = 0
+}
+
+// What was taken until now. The pieces arrive in a function, which can only change what
+// is shared.
+private type Taken {
+  count: shared.Number
+  sum: shared.Number
+  refused: shared.Number
+  tell: (fn(Int, Int?))? = none
+
+  fn take(self, data: Bytes, total: Int?, give: fn(Bytes) -> !) -> ! {
+    give(data) catch e {
+      self.refused.set(1)
+      return e
+    }
+    self.sum.set(gzip.crc32c(data, self.sum.get()))
+    self.count.add(data.len())
+    match self.tell {
+      some(tell) -> tell(self.count.get(), total)
+      none -> {}
+    }
+  }
+}
+
+private fn no_parts(name: String) -> Error {
+  Invalid("gcp: {name}: this file can't be had in parts")
+}
+
+private fn range(first: Int, last: Int) -> String {
+  "bytes={first}-{last < 0 ? "" : "{last}"}"
+}
+
+private type Piece {
+  first: Int
+  last: Int
+  total: Int
+}
+
+// "bytes 0-1048575/52428800". What isn't like that has a first byte of -1.
+private fn part_of(r: http.Response) -> Piece {
+  let words = (r.header_of("content-range") ?? "").replace("bytes ", "").replace("/", "-").split("-")
+  if words.len() != 3 {
+    return Piece(-1, -1, -1)
+  }
+  Piece(words[0].to_int() ?? -1, words[1].to_int() ?? -1, words[2].to_int() ?? -1)
+}
+
+private fn about(r: http.Response) -> Downloaded {
+  // "crc32c=n03x6A==,md5=Ojk9c3dhfxgoKVVHYwFbHQ==", in one header or in two of the same
+  // name.
+  var sum = ""
+  for h in r.headers {
+    if h.name.lower() == "x-goog-hash" {
+      for one in h.value.split(",") {
+        if one.trim().starts_with("crc32c=") {
+          sum = one.trim().slice(7, one.trim().len())
+        }
+      }
+    }
+  }
+
+  // Kept as gzip and given unpacked: the checksum is of the other one.
+  let unpacked = (r.header_of("x-goog-stored-content-encoding") ?? "") == "gzip" and (r.header_of("content-encoding") ?? "") != "gzip"
+  Downloaded(
+    content_type: r.content_type,
+    etag: r.header_of("etag") ?? "",
+    generation: r.header_of("x-goog-generation") ?? "",
+    crc32c: unpacked ? "" : sum
+  )
+}

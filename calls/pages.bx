@@ -1,0 +1,99 @@
+/*
+  pages: lists that Google gives in parts. The type is yours, with the fields you want:
+
+    type Secrets { secrets: List[Secret] = [] }
+
+    var pages = secrets.pages('/v1/projects/montreal-shop/secrets')
+    while true {
+      let page: Secrets? = pages.next()
+      match page {
+        some(p) -> show(p.secrets)
+        none -> break
+      }
+    }
+*/
+
+import calls.request.{Request}
+import core.problems
+import json
+
+private type Marks {
+  nextPageToken: String = ""
+
+  // BigQuery's name for it.
+  pageToken: String = ""
+}
+
+fn of(request: Request) -> Pages {
+  Pages(request)
+}
+
+type Pages {
+  private request: Request
+  private next_mark: String = ""
+  private over: Bool = false
+  private given: Int = 0
+  private most: Int = 100_000
+
+  // How many things in each page. Google may give fewer.
+  fn size(self, n: Int) -> Pages {
+    self.query("pageSize", "{n}")
+  }
+
+  // The same for the older services (Storage, Compute, BigQuery), which say it otherwise.
+  fn max_results(self, n: Int) -> Pages {
+    self.query("maxResults", "{n}")
+  }
+
+  fn query(self, name: String, value: String) -> Pages {
+    var p = self
+    p.request = self.request.query(name, value)
+    p
+  }
+
+  // Goes on from a mark that `mark()` gave, maybe in another program.
+  fn starting_at(self, mark: String) -> Pages {
+    var p = self
+    p.next_mark = mark
+    p
+  }
+
+  // The most pages to ask for (100 000): then it's a failure, not a list that never ends.
+  fn at_most(self, pages: Int) -> Pages {
+    var p = self
+    p.most = pages
+    p
+  }
+
+  // Where the next page begins, "" at the beginning and at the end.
+  fn mark(self) -> String {
+    self.next_mark
+  }
+
+  // The next page, `none` after the last. After a failure, `next` asks for the same page
+  // again.
+  var fn next[T](self) -> T?! {
+    if self.over {
+      return none
+    }
+    if self.given >= self.most {
+      return Failed("gcp: {self.request.service.name}: more than {self.most} pages")
+    }
+
+    let ask = self.next_mark == "" ? self.request : self.request.query("pageToken", self.next_mark)
+    let r = ask.send()
+    let page: T = json.decode(r.body) catch e {
+      return Failed("gcp: {self.request.service.name}: the page isn't what was expected: {problems.cut(e.message)}")
+    }
+    let marks: Marks = json.decode(r.body) catch _ { Marks() }
+    let next = marks.nextPageToken == "" ? marks.pageToken : marks.nextPageToken
+    if next != "" and next == self.next_mark {
+      return Failed("gcp: {self.request.service.name}: the list goes round: the next page is this one")
+    }
+
+    self.given += 1
+    self.next_mark = next
+    self.over = next == ""
+    page
+  }
+}

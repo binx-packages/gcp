@@ -1,0 +1,98 @@
+/*
+  token: what opens Google's doors for an hour.
+*/
+
+import json
+import jwt
+import time
+
+type Token {
+  #[Sensitive]
+  text: String
+
+  // When it ends, in seconds since 1970. 0: nobody said.
+  expires_at: Int = 0
+
+  // How it goes in the Authorization header.
+  scheme: String = "Bearer"
+
+  // Seconds it still lives, `none` when nobody said when it ends.
+  fn seconds_left(self) -> Int? {
+    self.expires_at == 0 ? none : self.expires_at - now()
+  }
+
+  fn expired(self) -> Bool {
+    self.expires_at != 0 and self.expires_at <= now()
+  }
+}
+
+fn now() -> Int {
+  time.now().unix()
+}
+
+// What token servers answer. Each uses a part of it.
+type Answer {
+  access_token: String = ""
+  id_token: String = ""
+  refresh_token: String = ""
+  expires_in: Int? = none
+}
+
+// A token lives an hour when nobody says, and a day at most: a number from outside
+// can be anything.
+let USUAL_SECONDS = 3600
+let MOST_SECONDS = 86_400
+
+// The largest token that goes in a request: servers refuse longer headers.
+let LONGEST_TOKEN = 32_768
+
+fn read(body: String, who: String) -> Answer! {
+  let a: Answer = json.decode(body) catch _ {
+    return Unavailable("gcp: {who} answered with something that isn't a token")
+  }
+  a
+}
+
+// A token that lives `seconds` from now.
+fn make(text: String, seconds: Int?, who: String) -> Token! {
+  check(text, who)?
+  let lives = seconds ?? USUAL_SECONDS
+  if lives <= 0 {
+    return Unavailable("gcp: {who} gave a token that has already expired")
+  }
+  Token(text, now() + (lives > MOST_SECONDS ? MOST_SECONDS : lives))
+}
+
+// A token that ends at a moment written as "2026-12-29T15:04:05Z".
+fn make_until(text: String, until: String, who: String) -> Token! {
+  let end = time.parse(until) catch _ {
+    return Unavailable("gcp: {who} didn't say when its token ends")
+  }
+  make(text, end.unix() - now(), who)
+}
+
+// An ID token says itself when it ends.
+fn make_identity(text: String, who: String) -> Token! {
+  check(text, who)?
+  let inside = jwt.unverified(text) catch _ {
+    return Unavailable("gcp: {who} answered with something that isn't an ID token")
+  }
+  let end = inside.expires_at ?? now() + USUAL_SECONDS
+  make(text, end - now(), who)
+}
+
+// A token goes in a header: letters, digits and signs, with no space or line break.
+private fn check(text: String, who: String) -> ! {
+  if text == "" {
+    return Unavailable("gcp: {who} gave no token")
+  }
+  if text.len() > LONGEST_TOKEN {
+    return Unavailable("gcp: {who} gave a token that is too long")
+  }
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b <= 32 or b >= 127 {
+      return Unavailable("gcp: {who} gave a token with something strange in it")
+    }
+  }
+}

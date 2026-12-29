@@ -1,0 +1,134 @@
+/*
+  pretend: what the tests share. Google's servers are functions here, no address of
+  Google's is ever asked, and no real credentials are looked for: the variables that
+  could lead to some are emptied first.
+*/
+
+import core.settings.{Settings}
+import env
+import fs
+import http
+import jwt
+import net
+import x509
+
+let NAMES = [
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "GOOGLE_CLOUD_PROJECT",
+  "GCLOUD_PROJECT",
+  "CLOUDSDK_CORE_PROJECT",
+  "CLOUDSDK_CONFIG",
+  "CLOUDSDK_ACTIVE_CONFIG_NAME",
+  "GOOGLE_CLOUD_QUOTA_PROJECT",
+  "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+  "GOOGLE_API_CERTIFICATE_CONFIG",
+  "GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES",
+  "GCE_METADATA_HOST",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_REGION",
+  "AWS_DEFAULT_REGION",
+  "STORAGE_EMULATOR_HOST",
+  "PUBSUB_EMULATOR_HOST"
+]
+
+// Nobody listens there: a request that no test expected ends on this computer.
+let NOWHERE = "http://127.0.0.1:9"
+
+// An empty computer: no variables, and a home with nothing in it. Gives the home.
+fn clean() -> String! {
+  for name in NAMES {
+    env.set(name, "")
+  }
+  env.set("NO_GCE_CHECK", "true")
+  for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+    env.set(name, NOWHERE)
+  }
+  env.set("NO_PROXY", "127.0.0.1,localhost")
+  env.set("no_proxy", "127.0.0.1,localhost")
+
+  // A pretend answer reaches only the processes that begin after it, and a session has
+  // one that keeps its tokens: from here on, none can ask the real Google.
+  http.fake({})
+  let home = fs.temp_dir()
+  env.set("HOME", home)
+  home
+}
+
+// Settings that don't wait between tries.
+fn quick() -> Settings {
+  Settings(first_pause_ms: 1, longest_pause_ms: 2, token_rest_ms: 1)
+}
+
+let EMAIL = "orders@montreal-shop.iam.gserviceaccount.com"
+
+type KeyJson {
+  type: String = "service_account"
+  project_id: String = "montreal-shop"
+  private_key_id: String = "key-7"
+  private_key: String
+  client_email: String = EMAIL
+  token_uri: String = "https://oauth2.googleapis.com/token"
+  universe_domain: String = "googleapis.com"
+}
+
+fn new_key() -> x509.PrivateKey! {
+  x509.generate_rsa(2048)
+}
+
+fn key_json(key: x509.PrivateKey) -> KeyJson {
+  KeyJson(private_key: key.pem())
+}
+
+// What the token server says.
+fn token_answer(text: String, seconds: Int) -> http.Response {
+  http.text('{"access_token": "' + text + '", "expires_in": ' + "{seconds}" + ', "token_type": "Bearer"}')
+}
+
+type IdClaims {
+  aud: String
+  exp: Int
+  email: String = EMAIL
+}
+
+fn id_token(audience: String, expires_at: Int) -> String! {
+  jwt.sign(IdClaims(audience, expires_at), jwt.hs256("a key that only the tests have, 32+"))
+}
+
+// A server on this computer, on a free port. Gives its address.
+fn serve(answer: fn(http.Request) -> http.Response) -> String {
+  let l = net.listen(0) ?? panic("no free port")
+  spawn http.serve_on(l, 0, answer, http.Immediate, http.start_plain)
+  "http://127.0.0.1:{l.port}"
+}
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+let WORKED = "it worked"
+
+// The failure that a session or anything else gave: "Kind: message".
+fn failure[T](got: T!) -> String {
+  match got {
+    ok(_) -> WORKED
+    err(e) -> "{kind_of(e)}: {e.message}"
+  }
+}
+
+fn assert_has(text: String, part: String) {
+  assert_eq(text.contains(part) ? "found" : "it isn't in: {text}", "found")
+}
+
+fn assert_lacks(text: String, part: String) {
+  assert_eq(text.contains(part) ? "it's in: {text}" : "not there", "not there")
+}

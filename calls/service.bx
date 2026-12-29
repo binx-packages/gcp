@@ -1,0 +1,157 @@
+/*
+  service: one of Google's services, or one of yours that asks who calls.
+*/
+
+import calls.operations.{Operation}
+import calls.request.{Request}
+import calls.session.{Session}
+import calls.upload.{Upload}
+import calls.download.{Download}
+import calls.pages.{Pages}
+import core.addresses
+import core.kinds.{Method, RegionalAddress}
+
+type Key {
+  #[Sensitive]
+  text: String
+}
+
+// How a call says who makes it.
+enum How {
+  ByToken
+  ByIdentity(audience: String)
+  ByKey(key: Key)
+  ByNobody
+}
+
+type Service {
+  session: Session
+
+  // "storage", for messages and tracing.
+  name: String
+
+  // Where calls go: "https://storage.googleapis.com".
+  address: String
+
+  // How its calls say who makes them.
+  how: How
+
+  // ================================================================ another address
+
+  /*
+    The same service at another address: a proxy, or Private Service Connect with names
+    of your own. Tokens go there, so it's https://, unless it's this computer.
+  */
+  fn with_address(self, address: String) -> Service! {
+    let here = address.starts_with("http://") and addresses.is_here(address)
+    if not address.starts_with("https://") and not here or addresses.has_blank(address) or address.contains("?") {
+      return Invalid("gcp: a service's address begins with https://, and only one on this computer with http://")
+    }
+    var s = self
+    s.address = addresses.without_slash(address)
+    s
+  }
+
+  // In one region, for data that has to stay there: "northamerica-northeast1" is
+  // Montreal. The service's documentation says which form it has.
+  fn in_region(self, region: String, form: RegionalAddress) -> Service! {
+    if not addresses.is_region(region) {
+      return Invalid("gcp: a region has a name like northamerica-northeast1")
+    }
+    let universe = self.session.universe
+    var s = self
+    s.address = match form {
+      Rep -> "https://{self.name}.{region}.rep.{universe}"
+      RegionFirst -> "https://{region}-{self.name}.{universe}"
+    }
+    s
+  }
+
+  // Through a Private Service Connect endpoint of your network, by the endpoint's name:
+  // "shop" is https://storage-shop.p.googleapis.com.
+  fn private_connect(self, endpoint: String) -> Service! {
+    if not addresses.is_region(endpoint) {
+      return Invalid("gcp: a Private Service Connect endpoint has a name of small letters and digits")
+    }
+    var s = self
+    s.address = "https://{self.name}-{endpoint}.p.{self.session.universe}"
+    s
+  }
+
+  // An emulator, "localhost:9199". It gets no credentials, wherever it is.
+  fn emulator(self, address: String) -> Service! {
+    let whole = address.contains("://") ? address : "http://{address}"
+    let web = whole.starts_with("http://") or whole.starts_with("https://")
+    if not web or addresses.has_blank(whole) or whole.contains("?") {
+      return Invalid("gcp: an emulator has an address like localhost:9199")
+    }
+    var s = self
+    s.address = addresses.without_slash(whole)
+    s.how = ByNobody
+    s
+  }
+
+  // The same without saying who calls, for what everybody may read.
+  fn without_credentials(self) -> Service {
+    var s = self
+    s.how = ByNobody
+    s
+  }
+
+  // ================================================================ calls
+
+  /*
+    A call to complete: parameters, a body, headers, limits. `gcp.path` puts names in
+    the path.
+
+      let r = storage.request(gcp.Get, '/storage/v1/b/menus').query("fields", "name").send()
+  */
+  fn request(self, method: Method, path: String) -> Request {
+    Request(self, method, path)
+  }
+
+  // GET, and the answer's JSON as a type of yours.
+  fn get[T](self, path: String) -> T! {
+    self.request(kinds.Get, path).read()
+  }
+
+  // POST with JSON. It isn't tried again after a failure, unless you say that it's safe:
+  // `request(gcp.Post, path).json(body).safe_to_repeat()`.
+  fn post[T](self, path: String, body: Json) -> T! {
+    self.request(kinds.Post, path).json(body).read()
+  }
+
+  fn put[T](self, path: String, body: Json) -> T! {
+    self.request(kinds.Put, path).json(body).read()
+  }
+
+  fn patch[T](self, path: String, body: Json) -> T! {
+    self.request(kinds.Patch, path).json(body).read()
+  }
+
+  fn delete(self, path: String) -> ! {
+    let _ = self.request(kinds.Delete, path).send()
+  }
+
+  // ================================================================ more than one call
+
+  // The pages of a list (calls/pages.bx).
+  fn pages(self, path: String) -> Pages {
+    self.request(kinds.Get, path).pages()
+  }
+
+  // Work that Google does meanwhile, by its name or address (calls/operations.bx).
+  fn operation(self, path: String) -> Operation {
+    Operation(self, path)
+  }
+
+  // Sends a file or data of any size (calls/upload.bx).
+  fn upload(self, path: String) -> Upload {
+    upload.of(self.request(kinds.Post, path))
+  }
+
+  // Gets a file of any size (calls/download.bx).
+  fn download(self, path: String) -> Download {
+    download.of(self.request(kinds.Get, path))
+  }
+}

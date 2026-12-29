@@ -1,0 +1,323 @@
+/*
+  request: one call, completed step by step, then sent.
+
+    let r = storage.request(gcp.Post, '/storage/v1/b')
+      .query("project", "montreal-shop")
+      .json(NewBucket("menus"))
+      .safe_to_repeat()
+      .send()
+
+  A call that failed in a way that can pass (too many calls, a server's error, no
+  answer) is made again after a pause, when doing it twice does no harm: GET, HEAD, PUT
+  and DELETE, and the others when you say so.
+*/
+
+import calls.operations.{Operation}
+import calls.pages.{Pages}
+import calls.service.{Service}
+import calls.session
+import core.addresses
+import core.kinds.{Method}
+import core.problems
+import core.settings.{Settings}
+import http
+import json
+import os
+import url
+
+type Request {
+  service: Service
+  method: Method
+  path: String
+  private pairs: List[String] = []
+  private extra: Map[String, String] = {}
+  private body: Bytes = "".to_bytes()
+  private body_type: String = ""
+  private repeat: Bool = false
+  private timeout_ms: Int = 0
+  private most_tries: Int = 0
+
+  // The largest answer, when it isn't the settings', and who gets it piece by piece.
+  private most: Int = 0
+  private give: (fn(Bytes) -> !)? = none
+
+  // ================================================================ what to send
+
+  // A parameter after the ?. The same name twice sends both.
+  fn query(self, name: String, value: String) -> Request {
+    var r = self
+    r.pairs.push("{url.encode(name)}={url.encode(value)}")
+    r
+  }
+
+  // JSON, of any value.
+  fn json(self, value: Json) -> Request {
+    self.text(value, "application/json")
+  }
+
+  fn text(self, body: String, content_type: String) -> Request {
+    self.bytes(body.to_bytes(), content_type)
+  }
+
+  fn bytes(self, body: Bytes, content_type: String) -> Request {
+    var r = self
+    r.body = body
+    r.body_type = content_type
+    r
+  }
+
+  fn header(self, name: String, value: String) -> Request {
+    var r = self
+    r.extra[name.lower()] = value
+    r
+  }
+
+  // ================================================================ parameters of every service
+
+  // Only these fields of the answer: "items(name,size),nextPageToken".
+  fn fields(self, names: String) -> Request {
+    self.query("fields", names)
+  }
+
+  // Why, for the audit log.
+  fn reason(self, text: String) -> Request {
+    self.header("x-goog-request-reason", text)
+  }
+
+  // Whose limits count, any text of up to 40 letters: one of your visitors.
+  fn quota_user(self, who: String) -> Request {
+    self.query("quotaUser", who)
+  }
+
+  // Only if it's still this version: Conflict when somebody changed it.
+  fn if_match(self, etag: String) -> Request {
+    self.header("if-match", etag)
+  }
+
+  // Only if it's another version than this one: `gcp.is_unchanged(e)` when it isn't.
+  fn if_none_match(self, etag: String) -> Request {
+    self.header("if-none-match", etag)
+  }
+
+  // ================================================================ limits
+
+  // Doing it twice does no harm: it can be tried again.
+  fn safe_to_repeat(self) -> Request {
+    var r = self
+    r.repeat = true
+    r
+  }
+
+  // The most for one try, instead of the settings' `timeout_ms`.
+  fn timeout(self, ms: Int) -> Request {
+    var r = self
+    r.timeout_ms = ms
+    r
+  }
+
+  // How many tries in all, instead of the settings' `tries`. 1: only one.
+  fn tries(self, n: Int) -> Request {
+    var r = self
+    r.most_tries = n
+    r
+  }
+
+  // ================================================================ sending
+
+  // The answer. One whose status isn't good is a failure (see core/problems.bx).
+  fn send(self) -> http.Response! {
+    let r = self.send_as_is()
+    if r.code == 304 {
+      return Failed("gcp: {self.service.name}: it hasn't changed", {"status": "304", "code": UNCHANGED})
+    }
+    r
+  }
+
+  // The answer's JSON as a type of yours.
+  fn read[T](self) -> T! {
+    let r = self.send()
+    let value: T = json.decode(r.body) catch e {
+      return Failed("gcp: {self.service.name}: the answer isn't what was expected: {problems.cut(e.message)}", {"status": "{r.code}"})
+    }
+    value
+  }
+
+  // Begins work that takes a while, and gives what to wait for (calls/operations.bx).
+  fn start(self) -> Operation! {
+    let r = self.send()
+    operations.started(self, r.body)
+  }
+
+  // The pages of a list, beginning with this request.
+  fn pages(self) -> Pages {
+    pages.of(self)
+  }
+
+  // The same, where 304 is an answer too.
+  private fn send_as_is(self) -> http.Response! {
+    let mine = self.service.session
+    let span = session.trace_start(mine, self.names())
+    let out: http.Response! = self.repeated()
+    session.trace_end(mine, span, what_happened(out))
+    out
+  }
+
+  private fn repeated(self) -> http.Response! {
+    if not self.is_repeatable() {
+      return self.once()
+    }
+    let policy = session.policy_of(self.service.session)
+    (self.most_tries > 0 ? policy.tries(self.most_tries) : policy).run(fn() => self.once())
+  }
+
+  // The answer after one try, whatever happens.
+  fn attempt(self) -> http.Response! {
+    let mine = self.service.session
+    let span = session.trace_start(mine, self.names())
+    let out: http.Response! = self.once()
+    session.trace_end(mine, span, what_happened(out))
+    out
+  }
+
+  private fn is_repeatable(self) -> Bool {
+    self.repeat or self.method.is_repeatable()
+  }
+
+  // One try, or two when the token had been taken back.
+  private fn once(self) -> http.Response! {
+    let first = session.headers_of(self.service.session, self.service.how, "")
+    let r = self.exchange(first)
+    if r.code != 401 or not first.has("authorization") {
+      return self.checked(r)
+    }
+    let old = first["authorization"] ?? ""
+    let second = session.headers_of(self.service.session, self.service.how, old.slice((old.find(" ") ?? 0) + 1, old.len()))
+    self.checked(self.exchange(second)?)
+  }
+
+  private fn exchange(self, auth: Map[String, String]) -> http.Response! {
+    let ask = self.pending(auth)
+    let address = address(self)
+    ask.send(self.method.text(), address) catch e {
+      return problems.no_answer(self.service.name, e, [])
+    }
+  }
+
+  private fn checked(self, r: http.Response) -> http.Response! {
+    if r.code >= 200 and r.code < 300 or r.code == 304 {
+      return r
+    }
+    problems.of(self.service.name, r, [])
+  }
+
+  private fn pending(self, auth: Map[String, String]) -> http.Pending {
+    let c = self.service.session.settings
+    var ask = client(c).with_headers(self.extra).with_headers(auth)
+    if self.timeout_ms > 0 {
+      ask = ask.timeout(self.timeout_ms)
+    }
+    if self.most > 0 {
+      ask = ask.max_size(self.most)
+    }
+    match self.give {
+      some(give) -> ask = ask.each_part(give)
+      none -> {}
+    }
+    self.body_type == "" ? ask : ask.with_bytes(self.body, self.body_type)
+  }
+
+  // What the tracer hears, by OpenTelemetry's names.
+  private fn names(self) -> List[String] {
+    let q = self.path.find("?") ?? self.path.len()
+    [
+      "rpc.system",
+      "gcp-api",
+      "rpc.service",
+      self.service.name,
+      "http.request.method",
+      self.method.text(),
+      "server.address",
+      self.service.address,
+      "url.path",
+      self.path.slice(0, q)
+    ]
+  }
+}
+
+// ================================================================ for downloads
+
+// A request that asks for the bytes of a file, whose answer has at most `most`.
+fn limited(r: Request, most: Int) -> Request {
+  var out = as_file(r)
+  out.most = most
+  out
+}
+
+// One whose answer goes to `give`, a piece at a time.
+fn streamed(r: Request, give: fn(Bytes) -> !) -> Request {
+  var out = as_file(r)
+  out.give = give
+  out
+}
+
+// The file, not what's known about it, and as it is: not packed for the way.
+fn as_file(r: Request) -> Request {
+  r.header("accept-encoding", "identity").query("alt", "media")
+}
+
+// ================================================================ what isn't new
+
+let UNCHANGED = "NOT_MODIFIED"
+
+// Whether a failure says that nothing changed since the version you have (`if_none_match`).
+fn is_unchanged(e: Error) -> Bool {
+  (e.fields["code"] ?? "") == UNCHANGED
+}
+
+private fn what_happened(got: http.Response!) -> List[String] {
+  match got {
+    ok(r) -> ["http.response.status_code", "{r.code}"]
+    err(e) -> {
+      var out = ["error.type", e.fields["code"] ?? e.fields["status"] ?? "Unavailable", "error.message", e.message]
+      for name in ["status", "request_id", "tries"] {
+        match e.fields[name] {
+          some(value) -> {
+            out.push(name == "status" ? "http.response.status_code" : "gcp.{name}")
+            out.push(value)
+          }
+          none -> {}
+        }
+      }
+      out
+    }
+  }
+}
+
+// A client with the settings' limits and certificates. It follows no redirect.
+fn client(c: Settings) -> http.Pending {
+  let me = "gcp-binx/0.1 binx/{os.binx_version()}"
+  var ask = (
+    http
+    .timeout(c.timeout_ms)
+    .connect_timeout(c.connect_timeout_ms)
+    .max_size(c.max_answer)
+    .without_redirecting()
+    .with_headers({"User-Agent": c.agent == "" ? me : "{c.agent} {me}"})
+  )
+  if c.ca_file != "" {
+    ask = ask.with_ca(c.ca_file)
+  }
+  c.certificate == "" ? ask : ask.with_cert(c.certificate, c.certificate_key)
+}
+
+// The whole address of a request.
+fn address(r: Request) -> String! {
+  if not r.path.starts_with("/") or addresses.has_blank(r.path) {
+    return Invalid("gcp: a path begins with /, and has no spaces: gcp.path puts names in it")
+  }
+  let base = "{r.service.address}{r.path}"
+  if r.pairs.len() == 0 {
+    return base
+  }
+  "{base}{r.path.contains("?") ? "&" : "?"}{r.pairs.join("&")}"
+}

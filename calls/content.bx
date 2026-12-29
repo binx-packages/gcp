@@ -1,0 +1,112 @@
+/*
+  content: what an upload sends, a piece at a time, wherever it is.
+*/
+
+import base64
+import core.problems
+import fs
+
+enum Content {
+  Nothing
+  Memory(data: Bytes)
+  FromPath(path: String)
+  Pieces(next: fn() -> Bytes?!)
+}
+
+private enum Opened {
+  OpenMemory(data: Bytes)
+  OpenFile(path: String, file: fs.File)
+  OpenPieces(next: fn() -> Bytes?!)
+}
+
+// Reads it from the beginning to the end.
+type Reader {
+  private from: Opened
+
+  // How much it is, when that's known before the end.
+  total: Int? = none
+  private at: Int = 0
+  private over: Bool = false
+
+  // For pieces of any size: what came and wasn't given yet.
+  private waiting: List[Byte] = []
+
+  // The next `size` bytes, fewer only at the end.
+  var fn next(self, size: Int) -> Bytes! {
+    var out = "".to_bytes()
+    match self.from {
+      OpenMemory(data) -> out = data.slice(self.at, self.at + size < data.len() ? self.at + size : data.len())
+      OpenFile(path, file) -> out = self.of_file(path, file, size)?
+      OpenPieces(next) -> {
+        // One byte more than wanted says whether this is the end.
+        while not self.over and self.waiting.len() <= size {
+          match next()? {
+            some(more) -> self.waiting.append(more)
+            none -> self.over = true
+          }
+        }
+        let cut = size < self.waiting.len() ? size : self.waiting.len()
+        let all = self.waiting.to_bytes()
+        out = all.slice(0, cut)
+        self.waiting = []
+        self.waiting.append(all.slice(cut, all.len()))
+        self.over = self.over and cut == all.len()
+        self.at += out.len()
+        return out
+      }
+    }
+    self.at += out.len()
+    self.over = self.at == (self.total ?? 0)
+    out
+  }
+
+  private fn of_file(self, path: String, file: fs.File, size: Int) -> Bytes! {
+    let left = (self.total ?? 0) - self.at
+    let wanted = size < left ? size : left
+    if wanted == 0 {
+      return "".to_bytes()
+    }
+    let data = file.read_block(wanted)? ?? "".to_bytes()
+    if data.len() < wanted {
+      return Conflict("gcp: the file {path} became smaller while it was sent")
+    }
+    data
+  }
+
+  // Whether everything was given.
+  fn at_end(self) -> Bool {
+    self.over and self.waiting.len() == 0
+  }
+
+  fn close(self) {
+    match self.from {
+      OpenFile(_, file) -> file.close() catch _ {}
+      _ -> {}
+    }
+  }
+}
+
+fn open(content: Content) -> Reader! {
+  match content {
+    Nothing -> Invalid("gcp: an upload needs something to send: data, file or pieces")
+    Memory(data) -> Reader(OpenMemory(data), data.len())
+    Pieces(next) -> Reader(OpenPieces(next))
+    FromPath(path) -> {
+      let info = fs.info(path) catch e {
+        return NotFound("gcp: the file {path} can't be read: {problems.cut(e.message)}", {"path": path})
+      }
+      if info.kind != fs.Regular {
+        return Invalid("gcp: {path} isn't a file", {"path": path})
+      }
+      Reader(OpenFile(path, fs.open_raw(path)?), info.size)
+    }
+  }
+}
+
+// ================================================================ checksums
+
+// A CRC-32C as Google writes it: its four bytes, the largest first, in base64.
+fn sum_text(sum: Int) -> String {
+  let bytes: List[Byte] = [sum / 16_777_216 % 256, sum / 65_536 % 256, sum / 256 % 256, sum % 256]
+  base64.encode(bytes.to_bytes())
+}

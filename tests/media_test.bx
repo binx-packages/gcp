@@ -1,0 +1,586 @@
+// Files on their way: uploads in one request and in pieces, downloads, and connections
+// that drop in the middle.
+
+import calls.content
+import fs
+import gcp
+import gzip
+import http
+import net
+import shared
+import tests.pretend
+
+type Made {
+  name: String = ""
+  crc32c: String = ""
+}
+
+fn storage(address: String) -> gcp.Service! {
+  let s = gcp.session_with_token("ya29.shop", pretend.quick())?.service(gcp.Storage)
+  address == "" ? s : s.with_address(address)?
+}
+
+// Bytes that aren't the same anywhere, and the same each time.
+fn data(size: Int) -> Bytes {
+  var out: List[Byte] = []
+  for i in 0..size {
+    out.push((i * 31 + i / 251) % 256)
+  }
+  out.to_bytes()
+}
+
+fn sum(d: Bytes) -> String {
+  content.sum_text(gzip.crc32c(d, 0))
+}
+
+fn last() -> http.Sent {
+  let all = http.sent()
+  all[all.len() - 1]
+}
+
+// ================================================================ one request
+
+fn test_something_small() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text("\{\"name\": \"a\", \"crc32c\": \"{sum("menu".to_bytes())}\"\}"))
+  let up = storage("")?.upload('/upload/storage/v1/b/menus/o').kind("text/plain")
+  let made: Made = up.query("name", "été.txt").header("x-mine", "1").data("menu".to_bytes()).read()
+  assert_eq(made.name, "a")
+  assert_eq(last().method, "POST")
+  assert_eq(last().url, "https://storage.googleapis.com/upload/storage/v1/b/menus/o?name=%C3%A9t%C3%A9.txt&uploadType=media")
+  assert_eq(last().body, "menu")
+  assert_eq(last().headers["x-mine"] ?? "", "1")
+  assert_eq(last().headers["Content-Type"] ?? "", "text/plain")
+
+  // With what is known about it, both in one body.
+  let _ = up.about(Made("b")).data("menu".to_bytes()).send()
+  pretend.assert_has(last().url, "uploadType=multipart")
+  let line = (last().headers["Content-Type"] ?? "").replace("multipart/related; boundary=", "")
+  assert_eq(last().body, "--{line}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n\{\"name\":\"b\",\"crc32c\":\"\"\}\r\n--{line}\r\nContent-Type: text/plain\r\n\r\nmenu\r\n--{line}--\r\n")
+
+  // Another checksum than ours: something else arrived.
+  pretend.assert_has(pretend.failure(up.data("other".to_bytes()).send()), "what arrived isn't what was sent")
+  let wrong: Int = up.data("menu".to_bytes()).read() catch e {
+    pretend.assert_has(e.message, "the answer isn't what was expected")
+    1
+  }
+  assert_eq(wrong, 1)
+  pretend.assert_has(pretend.failure(up.send()), "needs something to send")
+
+  // An answer that isn't JSON has no checksum to compare.
+  http.fake_with(fn(_s) => http.text("thanks"))
+  assert_eq(up.data("menu".to_bytes()).send()?.body, "thanks")
+
+  // Sent again only when it's said to be safe.
+  http.fake_with(fn(_s) => http.text("").status(503))
+  let _ = pretend.failure(up.data("a".to_bytes()).send())
+  assert_eq(http.sent().len(), 1)
+  let _ = pretend.failure(up.safe_to_repeat().data("a".to_bytes()).send())
+  assert_eq(http.sent().len(), 6)
+}
+
+// ================================================================ in pieces
+
+let UNIT = 262_144
+let PLACE = "https://storage.googleapis.com/upload/storage/v1/b/menus/o?upload_id=secret-place"
+
+/*
+  A pretend Storage. `had` is how much it has, `trouble` what it does once: "" nothing,
+  "half" keeps half of a piece and fails, "deaf" keeps a piece and fails, "partly" keeps
+  half and says so.
+*/
+type Shelf {
+  had: shared.Number
+  calls: shared.Number
+  trouble: shared.Table[String, String]
+  kept: shared.Table[Int, Bytes]
+
+  fn answer(self, s: http.Sent) -> http.Response {
+    self.calls.add(1)
+    if s.method == "POST" {
+      return http.text("").with_header("Location", self.trouble.get("place") ?? PLACE)
+    }
+    if s.method == "DELETE" {
+      return http.text("").status(499)
+    }
+
+    let range = s.headers["content-range"] ?? ""
+    let total = range.slice((range.find("/") ?? 0) + 1, range.len()).to_int() ?? -1
+    if range.starts_with("bytes */") {
+      return self.had.get() == total ? self.complete() : self.so_far()
+    }
+    let from = range.slice(6, range.find("-") ?? 6).to_int() ?? -1
+    if from != self.had.get() {
+      return http.text("a hole: {from} after {self.had.get()}").status(400)
+    }
+
+    let how = self.trouble.pull("next") ?? ""
+    let keep = how == "half" or how == "partly" ? UNIT : s.data.len()
+    self.kept.put(from, s.data.slice(0, keep))
+    self.had.add(keep)
+    if how == "half" or how == "deaf" {
+      return http.text("").status(503)
+    }
+    self.had.get() == total ? self.complete() : self.so_far()
+  }
+
+  fn so_far(self) -> http.Response {
+    let r = http.text("").status(308)
+    self.had.get() == 0 ? r : r.with_header("Range", "bytes=0-{self.had.get() - 1}")
+  }
+
+  fn complete(self) -> http.Response {
+    http.text("\{\"name\": \"big\", \"crc32c\": \"{sum(self.all())}\"\}")
+  }
+
+  fn all(self) -> Bytes {
+    var out: List[Byte] = []
+    var at = 0
+    while at < self.had.get() {
+      let piece = self.kept.get(at) ?? "".to_bytes()
+      out.append(piece)
+      at += piece.len()
+    }
+    out.to_bytes()
+  }
+}
+
+fn shelf() -> Shelf {
+  let s = Shelf(shared.number(0), shared.number(0), shared.table(), shared.table())
+  http.fake_with(fn(sent) => s.answer(sent))
+  s
+}
+
+fn test_a_large_file_in_pieces() -> ! {
+  let home = pretend.clean()
+  let all = data(UNIT * 2 + 1_000)
+  fs.write_bytes("{home}/carte.pdf", all)
+  let told: Channel[String] = channel(20)
+  let on = shelf()
+  let up = (
+    storage("")?
+    .upload('/upload/storage/v1/b/menus/o')
+    .kind("application/pdf")
+    .about(Made("carte"))
+    .piece_size(1)
+    .progress(fn(sent, total) => told.send("{sent} of {total ?? -1}"))
+    .on_session(fn(place) => told.send(place))
+  )
+  let made: Made = up.file("{home}/carte.pdf").read()
+  assert_eq(made.name, "big")
+  assert_eq(on.all() == all, true)
+  assert_eq(told.receive() ?? "", PLACE)
+  assert_eq(told.receive() ?? "", "262144 of 525288")
+  assert_eq(told.receive() ?? "", "524288 of 525288")
+  assert_eq(told.receive() ?? "", "525288 of 525288")
+
+  let sent = http.sent()
+  assert_eq(sent.len(), 4)
+  pretend.assert_has(sent[0].url, "uploadType=resumable")
+  assert_eq(sent[0].headers["x-upload-content-type"] ?? "", "application/pdf")
+  assert_eq(sent[0].headers["x-upload-content-length"] ?? "", "525288")
+  assert_eq(sent[0].body, '{"name":"carte","crc32c":""}')
+  assert_eq(sent[1].headers["content-range"] ?? "", "bytes 0-262143/525288")
+  assert_eq(sent[3].headers["content-range"] ?? "", "bytes 524288-525287/525288")
+  assert_eq(sent[3].headers["x-goog-hash"] ?? "", "crc32c={sum(all)}")
+  assert_eq(sent[2].headers.has("x-goog-hash"), false)
+}
+
+fn next_piece(from: Channel[Bytes]) -> Bytes?! {
+  from.receive_within(0).value()
+}
+
+fn test_data_of_a_size_nobody_knows() -> ! {
+  let _ = pretend.clean()
+
+  // Exactly two pieces, in odd parts: the last is known to be the last.
+  for size in [UNIT * 2, UNIT * 2 + 7] {
+    let all = data(size)
+    let on = shelf()
+    let from: Channel[Bytes] = channel(100)
+    var at = 0
+    while at < size {
+      let end = at + 100_003 < size ? at + 100_003 : size
+      from.send(all.slice(at, end))
+      at = end
+    }
+    let _ = storage("")?.upload("/upload/o").piece_size(UNIT).pieces(fn() => next_piece(from)).send()
+    assert_eq(on.all() == all, true)
+    assert_eq(http.sent()[1].headers["content-range"] ?? "", "bytes 0-262143/*")
+    assert_eq(last().headers["content-range"] ?? "", "bytes {size > UNIT * 2 ? UNIT * 2 : UNIT}-{size - 1}/{size}")
+    assert_eq(http.sent()[0].headers.has("x-upload-content-length"), false)
+  }
+
+  // Nothing at all, and a source that fails.
+  http.fake_with(fn(_s) => http.text("\{\}"))
+  let _ = storage("")?.upload("/upload/o").pieces(fn() => none).send()
+  pretend.assert_has(last().url, "uploadType=media")
+  pretend.assert_has(pretend.failure(storage("")?.upload("/upload/o").pieces(fn() => Failed("the camera stopped")).send()), "the camera stopped")
+}
+
+fn test_going_on_after_trouble() -> ! {
+  let _ = pretend.clean()
+  let all = data(UNIT * 4)
+  for how in ["half", "deaf", "partly"] {
+    let on = shelf()
+    on.trouble.put("next", how)
+    let _ = storage("")?.upload("/upload/o").piece_size(UNIT * 2).data(all).send()
+    assert_eq("{how} {on.all() == all}", "{how} true")
+  }
+
+  // Everything arrived, and only the answer was lost.
+  let on = shelf()
+  let _ = storage("")?.upload("/upload/o").piece_size(UNIT * 2).data(all).on_session(fn(_p) => on.trouble.put("next", "")).send()
+  let late = shelf()
+  late.had.add(UNIT * 2)
+  late.kept.put(0, all.slice(0, UNIT * 2))
+  late.trouble.put("next", "deaf")
+  let made: Made = storage("")?.upload("/upload/o").piece_size(UNIT * 2).data(all).resume(PLACE).read()
+  assert_eq(made.crc32c, sum(all))
+}
+
+fn test_going_on_in_another_program() -> ! {
+  let _ = pretend.clean()
+  let all = data(UNIT * 3 + 5)
+  let up = storage("")?.upload("/upload/o").piece_size(UNIT * 2).data(all)
+  let on = shelf()
+  on.had.add(UNIT)
+  on.kept.put(0, all.slice(0, UNIT))
+  let _ = up.resume(PLACE).send()
+  assert_eq(on.all() == all, true)
+  assert_eq(http.sent()[0].headers["content-range"] ?? "", "bytes */{all.len()}")
+
+  // Complete already.
+  let made: Made = up.resume(PLACE).read()
+  assert_eq(made.name, "big")
+
+  // Another file, smaller than what Google has.
+  let other = shelf()
+  other.had.add(UNIT * 2)
+  pretend.assert_has(pretend.failure(storage("")?.upload("/upload/o").data(data(10)).resume(PLACE).send()), "it isn't the same file")
+
+  storage("")?.upload("/upload/o").cancel(PLACE)
+  assert_eq(last().method, "DELETE")
+  http.fake_with(fn(_s) => http.text("").status(403))
+  match up.cancel(PLACE) {
+    ok -> panic("it worked")
+    err(e) -> assert_eq(pretend.kind_of(e), "Forbidden")
+  }
+}
+
+// The address of a session comes from an answer: it can't lead elsewhere, and it's a
+// secret.
+fn test_where_the_pieces_go() -> ! {
+  let _ = pretend.clean()
+  let up = storage("")?.upload("/upload/o").piece_size(UNIT).data(data(UNIT + 1))
+  for bad in ["https://evil.example/x", "http://storage.googleapis.com/x", "https://storage.googleapis.com.evil.example/", "https://googleapis.com/", "/relative"] {
+    let on = shelf()
+    on.trouble.put("place", bad)
+    let said = pretend.failure(up.send())
+    assert_eq(http.sent().len(), 1)
+    pretend.assert_has(said, "gcp: ")
+  }
+  let on = shelf()
+  on.trouble.put("place", "")
+  pretend.assert_has(pretend.failure(up.send()), "didn't say where to send")
+
+  // Another of Google's servers gets the pieces, and no token.
+  let other = shelf()
+  other.trouble.put("place", "https://www.googleapis.com/upload/x?upload_id=1")
+  let _ = up.send()
+  assert_eq(http.sent()[1].headers.has("authorization"), false)
+  assert_eq(http.sent()[0].headers["authorization"] ?? "", "Bearer ya29.shop")
+
+  http.fake_with(fn(s) => s.method == "POST" ? http.text("").with_header("Location", PLACE) : http.text("\{\"error\": \{\"message\": \"bad {PLACE}\"\}\}").status(400))
+  let said = pretend.failure(up.send())
+  pretend.assert_has(said, "bad [hidden]")
+  pretend.assert_lacks(said, "secret-place")
+  http.fake_with(fn(s) => s.method == "POST" ? http.text("").with_header("Location", PLACE) : Unavailable("no way to {PLACE}"))
+  pretend.assert_lacks(pretend.failure(up.send()), "secret-place")
+}
+
+fn upload_against(r: http.Response) -> String! {
+  http.fake_with(fn(s) => s.method == "POST" ? http.text("").with_header("Location", PLACE) : r)
+  pretend.failure(storage("")?.upload("/upload/o").piece_size(UNIT).data(data(UNIT * 2)).send())
+}
+
+// Answers that can't be: nothing goes round forever.
+fn test_a_server_that_makes_no_sense() -> ! {
+  let _ = pretend.clean()
+  let far = http.text("").status(308)
+  pretend.assert_has(upload_against(far)?, "takes the data, and doesn't go on")
+  pretend.assert_has(upload_against(far.with_header("Range", "bytes=0-99999999"))?, "Google has 100000000 bytes, which can't be")
+  pretend.assert_has(upload_against(far.with_header("Range", "junk"))?, "which can't be")
+  pretend.assert_has(upload_against(http.text("\{\}"))?, "Google says that it's complete, before the end")
+  pretend.assert_has(upload_against(http.text("").status(410))?, "NotFound: gcp: storage: this upload's session has ended")
+
+  // It forgets what it had, after a failure.
+  let n = shared.number(0)
+  http.fake_with(fn(s) => forgetful(s, n))
+  pretend.assert_has(pretend.failure(storage("")?.upload("/upload/o").piece_size(UNIT).data(data(UNIT * 3)).send()), "Google has 0 bytes, which can't be")
+}
+
+fn forgetful(s: http.Sent, n: shared.Number) -> http.Response {
+  match n.add(1) {
+    1 -> http.text("").with_header("Location", PLACE)
+    2 -> http.text("").status(308).with_header("Range", "bytes=0-{UNIT - 1}")
+    3 -> http.text(s.method).status(503)
+    _ -> http.text("").status(308)
+  }
+}
+
+fn test_files_that_change() -> ! {
+  let home = pretend.clean()
+  let path = "{home}/log.txt"
+  let up = storage("")?.upload("/upload/o").piece_size(UNIT)
+  pretend.assert_has(pretend.failure(up.file("{home}/gone").send()), "NotFound: gcp: the file")
+  pretend.assert_has(pretend.failure(up.file(home).send()), "isn't a file")
+
+  fs.write_bytes(path, data(UNIT * 2))
+  let _ = shelf()
+  let shrinking = up.file(path).on_session(fn(_p) => fs.write(path, ""))
+  pretend.assert_has(pretend.failure(shrinking.send()), "became smaller")
+  fs.write(path, "")
+  http.fake_with(fn(_s) => http.text("\{\}"))
+  let _ = up.file(path).send()
+  assert_eq(last().body, "")
+}
+
+// ================================================================ downloads
+
+// A server of files, which knows about parts.
+fn give(s: http.Sent, all: Bytes) -> http.Response {
+  let range = (s.headers["range"] ?? "").replace("bytes=", "").split("-")
+  let from = range[0].to_int() ?? 0
+  let asked = range.len() > 1 ? range[1].to_int() ?? all.len() - 1 : all.len() - 1
+  let to = asked < all.len() ? asked : all.len() - 1
+  if from >= all.len() {
+    return http.text("").status(416)
+  }
+  about(http.bytes(all.slice(from, to + 1), "application/pdf").status(206).with_header("Content-Range", "bytes {from}-{to}/{all.len()}"), all)
+}
+
+fn about(r: http.Response, all: Bytes) -> http.Response {
+  r.with_header("ETag", "\"v1\"").with_header("x-goog-generation", "77").with_header("x-goog-hash", "crc32c={sum(all)},md5=x")
+}
+
+// The same answer with another value for a header.
+fn replaced(r: http.Response, name: String, value: String) -> http.Response {
+  var out = r
+  out.headers = []
+  for h in r.headers {
+    out = out.with_header(h.name, h.name == name ? value : h.value)
+  }
+  out
+}
+
+fn serving(all: Bytes) {
+  http.fake_with(fn(s) => give(s, all))
+}
+
+fn test_a_file_comes_down() -> ! {
+  let home = pretend.clean()
+  let all = data(300_000)
+  serving(all)
+  let path = '/storage/v1/b/menus/o/carte.pdf'
+  let told: Channel[String] = channel(20)
+  let down = storage("")?.download(path).query("userProject", "payer").header("x-mine", "1").first_piece(100_000).progress(fn(n, total) => told.send("{n} of {total ?? -1}"))
+  let got = down.save("{home}/carte.pdf")
+  assert_eq(fs.read_bytes("{home}/carte.pdf")? == all, true)
+  assert_eq(fs.exists("{home}/carte.pdf.part"), false)
+  assert_eq(got.bytes, 300_000)
+  assert_eq(got.size ?? 0, 300_000)
+  assert_eq(got.checked, true)
+  assert_eq(got.generation, "77")
+  assert_eq(got.content_type, "application/pdf")
+  assert_eq(told.receive() ?? "", "100000 of 300000")
+
+  // Two requests, and the second is for the same version.
+  assert_eq(http.sent().len(), 2)
+  assert_eq(http.sent()[0].headers["range"] ?? "", "bytes=0-99999")
+  assert_eq(http.sent()[0].headers["accept-encoding"] ?? "", "identity")
+  assert_eq(http.sent()[0].url, "https://storage.googleapis.com{path}?userProject=payer&alt=media")
+  assert_eq(http.sent()[1].headers["range"] ?? "", "bytes=100000-299999")
+  pretend.assert_has(http.sent()[1].url, "generation=77")
+
+  // In memory, and only a part.
+  assert_eq(down.bytes()? == all, true)
+  let part = storage("")?.download(path).from_byte(10).to_byte(19)
+  assert_eq(part.bytes()? == all.slice(10, 20), true)
+  let got_part = part.first_piece(4).each_part(fn(_d) => nothing())
+  assert_eq(got_part.bytes, 10)
+  assert_eq(got_part.checked, false)
+  assert_eq(storage("")?.download(path).from_byte(299_990).to_byte(400_000).first_piece(3).each_part(fn(_d) => nothing())?.bytes, 10)
+  assert_eq(storage("")?.download(path).from_byte(-5).first_piece(0).to_byte(0).each_part(fn(_d) => nothing())?.bytes, 1)
+  pretend.assert_has(pretend.failure(storage("")?.download(path).from_byte(300_000).bytes()), "status 416")
+  pretend.assert_has(pretend.failure(storage("")?.download(path).from_byte(300_000).each_part(fn(_d) => nothing())), "status 416")
+}
+
+fn nothing() -> ! {
+}
+
+fn test_empty_and_missing_files() -> ! {
+  let home = pretend.clean()
+  serving("".to_bytes())
+  let down = storage("")?.download("/x")
+  assert_eq(down.save("{home}/empty")?.bytes, 0)
+  assert_eq(fs.read("{home}/empty")?, "")
+  assert_eq(down.bytes()?.len(), 0)
+
+  http.fake_with(fn(_s) => http.text("").status(404))
+  pretend.assert_has(pretend.failure(down.save("{home}/no")), "NotFound: gcp: storage: status 404")
+  assert_eq(fs.exists("{home}/no"), false)
+  assert_eq(fs.exists("{home}/no.part"), false)
+}
+
+fn test_a_server_without_parts() -> ! {
+  let _ = pretend.clean()
+  let all = data(50_000)
+  http.fake_with(fn(_s) => about(http.bytes(all, "x/y"), all))
+  let down = storage("")?.download("/x")
+  assert_eq(down.each_part(fn(_d) => nothing())?.checked, true)
+  for part in [down.from_byte(5), down.to_byte(5)] {
+    pretend.assert_has(pretend.failure(part.bytes()), "can't be had in parts")
+    pretend.assert_has(pretend.failure(part.each_part(fn(_d) => nothing())), "can't be had in parts")
+  }
+
+  // Too large for the first piece: a real server, for its limit.
+  http.stop_faking()
+  let address = pretend.serve(fn(_r) => about(http.bytes(all, "x/y"), all))
+  let real = storage(address)?.download("/x").first_piece(1_000)
+  let got = real.each_part(fn(_d) => nothing())
+  assert_eq(got.bytes, 50_000)
+  assert_eq(got.checked, true)
+  pretend.assert_has(pretend.failure(real.from_byte(1).each_part(fn(_d) => nothing())), "can't be had in parts")
+}
+
+fn test_files_that_arent_what_they_should_be() -> ! {
+  let home = pretend.clean()
+  let all = data(3_000)
+  let down = storage("")?.download("/x").first_piece(1_000)
+
+  // Another checksum, in both ways of getting it. Nothing is left behind.
+  http.fake_with(fn(s) => replaced(give(s, all), "x-goog-hash", "crc32c=AAAAAA=="))
+  pretend.assert_has(pretend.failure(down.save("{home}/x")), "what arrived isn't what's there")
+  pretend.assert_has(pretend.failure(down.bytes()), "what arrived isn't what's there")
+  assert_eq(fs.exists("{home}/x"), false)
+
+  // Storage writes its two checksums in two headers of the same name.
+  http.fake_with(fn(_s) => http.bytes(all, "x/y").with_header("x-goog-hash", "md5=x").with_header("x-goog-hash", "crc32c={sum(all)}"))
+  assert_eq(down.each_part(fn(_d) => nothing())?.checked, true)
+
+  // Unpacked on the way: the checksum is of the packed one, and isn't compared.
+  http.fake_with(fn(s) => replaced(give(s, all), "x-goog-hash", "crc32c=AAAAAA==").with_header("x-goog-stored-content-encoding", "gzip"))
+  assert_eq(down.each_part(fn(_d) => nothing())?.checked, false)
+
+  // Another part than the one asked for.
+  for bad in ["bytes 5-1004/3000", "bytes 0-5/3000", "nonsense", "bytes a-b/c"] {
+    http.fake_with(fn(s) => replaced(give(s, all), "Content-Range", bad))
+    pretend.assert_has(pretend.failure(down.each_part(fn(_d) => nothing())), "isn't the part of the file")
+  }
+  let n = shared.number(0)
+  http.fake_with(fn(s) => n.add(1) == 1 ? give(s, all) : http.bytes(all, "x/y"))
+  pretend.assert_has(pretend.failure(down.each_part(fn(_d) => nothing())), "isn't the part of the file")
+
+  // Shorter than it said, each time.
+  let m = shared.number(0)
+  http.fake_with(fn(s) => m.add(1) == 1 ? give(s, all) : give(s, all.slice(0, 2_000)))
+  pretend.assert_has(pretend.failure(down.each_part(fn(_d) => nothing())), "gcp: storage")
+
+  // The version by its ETag, when there's no number.
+  let k = shared.number(0)
+  http.fake_with(fn(s) => k.add(1) == 1 ? http.bytes(all.slice(0, 1_000), "x/y").status(206).with_header("Content-Range", "bytes 0-999/3000").with_header("ETag", "\"v1\"") : http.text(s.headers["if-match"] ?? "").status(412))
+  pretend.assert_has(pretend.failure(down.each_part(fn(_d) => nothing())), "Conflict")
+  assert_eq(last().headers["if-match"] ?? "", "\"v1\"")
+}
+
+// What the program's own function says ends it, at once.
+fn test_a_function_that_refuses() -> ! {
+  let _ = pretend.clean()
+  serving(data(3_000))
+  let count = shared.number(0)
+  let down = storage("")?.download("/x").first_piece(1_000)
+  pretend.assert_has(pretend.failure(down.each_part(fn(_d) => refuse(count, 1))), "the disk is full")
+  assert_eq(http.sent().len(), 1)
+  pretend.assert_has(pretend.failure(down.each_part(fn(_d) => refuse(count, 3))), "the disk is full")
+  assert_eq(http.sent().len(), 3)
+}
+
+fn refuse(count: shared.Number, at: Int) -> ! {
+  if count.add(1) >= at {
+    return Unavailable("the disk is full")
+  }
+}
+
+// ================================================================ a connection that drops
+
+/*
+  A server by hand: it answers with parts, and the second time it sends half of what it
+  promised ("half"), or all of it and promises more ("more"), and hangs up.
+*/
+fn dropping(l: net.Listener, all: Bytes, seen: Channel[String], how: String) {
+  var n = 0
+  while true {
+    match l.accept() {
+      some(c) -> {
+        n += 1
+        answer_half(c, all, seen, n, how)
+        c.close()
+      }
+      none -> return
+    }
+  }
+}
+
+fn answer_half(c: net.Conn, all: Bytes, seen: Channel[String], n: Int, how: String) {
+  // The whole of a GET is its head.
+  var head = ""
+  while not head.contains("\r\n\r\n") {
+    head = "{head}{c.read() ?? "\r\n\r\n"}"
+  }
+
+  var from = 0
+  var to = all.len() - 1
+  for line in head.split("\r\n") {
+    if line.lower().starts_with("range: ") {
+      seen.send(line.slice(7, line.len()))
+      let parts = line.slice(13, line.len()).split("-")
+      from = parts[0].to_int() ?? 0
+      to = parts[1].to_int() ?? to
+    }
+  }
+  let part = all.slice(from, to + 1)
+  let more = how == "more" and n == 2 ? 5 : 0
+  let _ = c.write("HTTP/1.1 206 Partial Content\r\nConnection: close\r\nx-goog-generation: 7\r\nx-goog-hash: crc32c={sum(all)}\r\nContent-Range: bytes {from}-{to}/{all.len()}\r\nContent-Length: {part.len() + more}\r\n\r\n")
+  let _ = c.write_bytes(how == "half" and n == 2 ? part.slice(0, part.len() / 2) : part)
+}
+
+fn test_a_download_goes_on_where_it_stopped() -> ! {
+  let home = pretend.clean()
+  http.stop_faking()
+  let all = data(400_000)
+  let seen: Channel[String] = channel(20)
+  let l = net.listen(0) ?? panic("no free port")
+  spawn dropping(l, all, seen, "half")
+  let got = storage("http://127.0.0.1:{l.port}")?.download("/x").first_piece(100_000).save("{home}/x")
+  assert_eq(got.checked, true)
+  assert_eq(fs.read_bytes("{home}/x")? == all, true)
+  assert_eq(seen.receive() ?? "", "bytes=0-99999")
+  assert_eq(seen.receive() ?? "", "bytes=100000-399999")
+  assert_eq(seen.receive() ?? "", "bytes=250000-399999")
+}
+
+// Every byte came, and then the connection broke: there's nothing left to ask for.
+fn test_a_connection_that_drops_at_the_very_end() -> ! {
+  let _ = pretend.clean()
+  http.stop_faking()
+  let all = data(40_000)
+  let seen: Channel[String] = channel(20)
+  let l = net.listen(0) ?? panic("no free port")
+  spawn dropping(l, all, seen, "more")
+  let got = storage("http://127.0.0.1:{l.port}")?.download("/x").first_piece(10_000).each_part(fn(_d) => nothing())
+  assert_eq(got.checked, true)
+  assert_eq(seen.receive() ?? "", "bytes=0-9999")
+  assert_eq(seen.receive() ?? "", "bytes=10000-39999")
+  assert_eq(seen.receive_within(50).value() ?? "nothing more", "nothing more")
+}

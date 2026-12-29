@@ -1,0 +1,43 @@
+/*
+  key.bx: a service account's key that signs its own tokens, without asking Google for
+  one, and other signatures.
+
+    binx run key.bx
+
+  The key is made here, so the program runs without an account. With a real one, the
+  text comes from a file: gcp.session_from("shop.json", gcp.ServiceAccount, settings).
+*/
+
+import base64
+import gcp
+import json
+import jwt
+import x509
+
+// A service account's file has these, and a few more.
+type KeyFile {
+  type: String = "service_account"
+  project_id: String = "montreal-shop"
+  private_key_id: String = "key-1"
+  private_key: String
+  client_email: String = "orders@montreal-shop.iam.gserviceaccount.com"
+}
+
+fn main() -> ! {
+  let text = json.encode(KeyFile(private_key: x509.generate_rsa(2048)?.pem()))
+  let session = gcp.session_from_json(text, gcp.ServiceAccount, gcp.Settings(self_signed: true, scopes: [gcp.StorageReadOnly]))
+  print("{session.email()?} of {session.project()?}")
+
+  // What the token says. `session.headers()` gives it to a client of another kind, gRPC.
+  let token = session.token()
+  let inside = jwt.unverified(token.text)
+  let left = token.seconds_left() ?? 0
+  print("from {inside.issuer}, for about {(left + 30) / 60} minutes")
+
+  // Shown or stored, a token hides itself.
+  print(json.encode(token))
+
+  // A signature, for an address that opens a file for a while.
+  let signed = session.sign("GET menus-montreal/hiver/brunch.txt".to_bytes())
+  print("{base64.encode(signed.signature).len()} letters, signed with {signed.key_id}")
+}

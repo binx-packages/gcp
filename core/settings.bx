@@ -1,0 +1,132 @@
+/*
+  settings: everything that can be set, and what a credentials file may name.
+*/
+
+import core.kinds.{Scope}
+
+/*
+  What a credentials file may make this program do. A file of the kind external_account
+  names a file to read, an address to ask or a program to run, and the addresses that
+  get what came out of it. Somebody who can give you such a file can read your files
+  with it, so nothing of that is allowed unless it's listed here.
+
+  `gcp.session()` has `local: true` for the file that you set up on this computer. For a
+  file that comes from anywhere else, list what you expect.
+
+  Secrets are only ever sent to Google's own addresses, whatever this says, except those
+  in `hosts`.
+*/
+type Trust {
+  // Any file, address and program that the file names, to get the first token from.
+  local: Bool = false
+
+  // Or only these: whole paths, whole addresses, whole commands.
+  files: List[String] = []
+  addresses: List[String] = []
+  programs: List[String] = []
+
+  // Other servers than Google's that may get secrets, for a proxy or Google Distributed
+  // Cloud: "tokens.example.qc.ca", or with a port, "tokens.example.qc.ca:8443".
+  hosts: List[String] = []
+
+  // Other universes than googleapis.com that a file may belong to: "example-cloud.goog".
+  universes: List[String] = []
+}
+
+/*
+  The settings of a session. Everything can be left out:
+
+    gcp.session_with(gcp.Settings(project: "montreal-shop", tries: 6))
+*/
+type Settings {
+  // The project. "": what the environment, the credentials or Google's machine say.
+  project: String = ""
+
+  // The project that pays and whose limits count. "": what the environment or the
+  // credentials say, if they do.
+  quota_project: String = ""
+
+  // What tokens are asked for.
+  scopes: List[Scope] = [kinds.CloudPlatform]
+
+  // Where Google's services are. "": what the credentials say, or googleapis.com.
+  universe: String = ""
+
+  // What a credentials file may name.
+  trust: Trust = Trust()
+
+  // ---------------------------------------------------------------- service accounts
+
+  // The person of your organization to act as, "ana@montreal-shop.example.com"
+  // (domain-wide delegation, for Gmail, Calendar and Drive).
+  subject: String = ""
+
+  // The key signs a token by itself, without asking Google for one: a request less, and
+  // no server to depend on.
+  self_signed: Bool = false
+
+  // The address of the only API to call, "https://pubsub.googleapis.com/". Google
+  // Distributed Cloud needs it, and with `self_signed` the token is for it, instead of
+  // for the scopes.
+  audience: String = ""
+
+  // ---------------------------------------------------------------- calls
+
+  // The most for one try of a call, and for connecting.
+  timeout_ms: Int = 30_000
+  connect_timeout_ms: Int = 10_000
+
+  // How many tries in all, the pause after the first (then twice as long each time),
+  // the longest pause, and the most for all of them together (0: no limit).
+  tries: Int = 5
+  first_pause_ms: Int = 500
+  longest_pause_ms: Int = 30_000
+  all_tries_ms: Int = 120_000
+
+  // The longest wait to accept when Google says when to come back.
+  patience_ms: Int = 60_000
+
+  // What Google sees as the program's name, "montreal-shop/1.4".
+  agent: String = ""
+
+  // The largest answer that is kept in memory.
+  max_answer: Int = 67_108_864
+
+  // ---------------------------------------------------------------- tokens
+
+  // How long before its end a token is renewed, at most a quarter of its life.
+  refresh_before_seconds: Int = 225
+
+  // The most for one request for a token.
+  token_timeout_ms: Int = 10_000
+
+  // The most for getting a token in all, with every request it takes.
+  token_limit_ms: Int = 60_000
+
+  // After a token that couldn't be had, the time to the next try. Until then, everybody
+  // gets the same failure.
+  token_rest_ms: Int = 1_000
+
+  // How long tokens for impersonated accounts live: up to 3600, or 43200 where your
+  // organization allows it.
+  token_seconds: Int = 3600
+
+  // The largest credentials file, token file, and answer with a token.
+  max_token_answer: Int = 1_048_576
+
+  // How many different tokens (scopes, audiences) are kept at once.
+  max_tokens: Int = 1_000
+
+  // How long to look for Google's metadata server, on a machine that may not be Google's.
+  metadata_timeout_ms: Int = 1_000
+
+  // ---------------------------------------------------------------- connections
+
+  // A file with your own certificate authority, "" for the system's.
+  ca_file: String = ""
+
+  // A client certificate and its key (files), for organizations that ask for one: calls
+  // then go to Google's addresses for that (storage.mtls.googleapis.com).
+  certificate: String = ""
+  certificate_key: String = ""
+}

@@ -1,0 +1,103 @@
+/*
+  storage.bx: a café's menus in Cloud Storage: send one, list them, get one back.
+
+    binx run storage.bx
+
+  It runs without an account: `shelf` is a small pretend Storage inside of the program.
+  With a real one, leave out what is marked, and the session finds your credentials.
+*/
+
+import gcp
+import http
+import net
+import shared
+
+type Menu {
+  name: String
+  size: String = "0"
+}
+
+type Menus {
+  items: List[Menu] = []
+}
+
+fn main() -> ! {
+  // Only for the pretend one.
+  let address = pretend_storage()
+  let session = gcp.session_without_credentials(gcp.Settings())
+  let storage = session.service(gcp.Storage)?.emulator(address)
+
+  // With a real one:
+  // let session = gcp.session()
+  // let storage = session.service(gcp.Storage)
+
+  // Send it. Something large goes in pieces, and goes on after a cut.
+  let made: Menu = (
+    storage
+    .upload('/upload/storage/v1/b/menus-montreal/o')
+    .query("name", "hiver/brunch.txt")
+    .kind("text/plain; charset=utf-8")
+    .data("Crêpes 12.50 $\nCafé au lait 5.25 $\n".to_bytes())
+    .read()
+  )
+  print("sent {made.name}")
+
+  // List them, a page at a time.
+  var pages = storage.pages('/storage/v1/b/menus-montreal/o').query("prefix", "hiver/")
+  while true {
+    let page: Menus? = pages.next()
+    match page {
+      some(p) -> {
+        for m in p.items {
+          print("{m.name}: {m.size} bytes")
+        }
+      }
+      none -> break
+    }
+  }
+
+  // Get it back. `save(path)` writes it to a file.
+  let path = gcp.path('/storage/v1/b/{bucket}/o/{name}', {"bucket": "menus-montreal", "name": "hiver/brunch.txt"})
+  print(storage.download(path).bytes()?.to_string_lossy().trim())
+
+  // What isn't there is a NotFound, like everywhere in BinX.
+  let summer = gcp.path('/storage/v1/b/{bucket}/o/{name}', {"bucket": "menus-montreal", "name": "ete/brunch.txt"})
+  let missing: Menu = storage.get(summer) catch NotFound(e) {
+    print(e.message)
+    Menu("none")
+  }
+  print(missing.name)
+}
+
+// ================================================================ the pretend Storage
+
+fn pretend_storage() -> String {
+  let l = net.listen(0) ?? panic("no free port")
+  let files: shared.Table[String, String] = shared.table()
+  spawn http.serve_on(l, 0, fn(req) => shelf(req, files), http.Immediate, http.start_plain)
+  "http://127.0.0.1:{l.port}"
+}
+
+fn shelf(req: http.Request, files: shared.Table[String, String]) -> http.Response {
+  if req.method == "POST" {
+    let name = req.query("name").text() ?? ""
+    files.put(name, req.body)
+    return http.json(Menu(name, "{req.body.len()}"))
+  }
+  if req.path.ends_with("/o") {
+    var found: List[Menu] = []
+    for name in files.keys() {
+      found.push(Menu(name, "{(files.get(name) ?? "").len()}"))
+    }
+    return http.json(Menus(found))
+  }
+  match files.get("hiver/brunch.txt") {
+    some(text) -> {
+      if req.path.contains("hiver") {
+        return http.text(text)
+      }
+    }
+    none -> {}
+  }
+  http.text('{"error": {"code": 404, "message": "No such object: menus-montreal/ete/brunch.txt"}}').status(404)
+}

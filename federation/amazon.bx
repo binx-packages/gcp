@@ -1,0 +1,202 @@
+/*
+  amazon: a program on Amazon's machines proves who it is with a signed question,
+  "who am I?", that Google sends to Amazon for it. The question is never sent from here.
+
+  A credentials file names the addresses of Amazon's metadata server. They must be
+  exactly those: another address would get a request from inside of your network, and
+  could give the keys of somebody else.
+*/
+
+import aws
+import core.problems
+import core.settings.{Settings}
+import env
+import federation.shape.{Where}
+import http
+import json
+import time
+import tokens.exchange
+import url
+
+// Amazon's metadata server, at its two addresses.
+let SERVERS = ["http://169.254.169.254", "http://[fd00:ec2::254]"]
+
+let KEYS_PATH = "/latest/meta-data/iam/security-credentials"
+let ZONE_PATH = "/latest/meta-data/placement/availability-zone"
+let SESSION_PATH = "/latest/api/token"
+
+let QUESTION = "?Action=GetCallerIdentity&Version=2011-06-15"
+
+private type Header {
+  key: String
+  value: String
+}
+
+private type Question {
+  url: String
+  method: String
+  headers: List[Header]
+}
+
+private type RoleKeys {
+  AccessKeyId: String = ""
+  #[Sensitive]
+  SecretAccessKey: String = ""
+  #[Sensitive]
+  Token: String = ""
+}
+
+// Checks what the file says, when it's read.
+fn check(w: Where) -> ! {
+  if w.environment_id != "aws1" {
+    return Invalid("gcp: the credentials file is for \"{problems.cut(w.environment_id)}\", which isn't known: aws1 is")
+  }
+  check_server(w.url, KEYS_PATH, "credential_source.url")
+  check_server(w.region_url, ZONE_PATH, "credential_source.region_url")
+  check_server(w.imdsv2_session_token_url, SESSION_PATH, "credential_source.imdsv2_session_token_url")
+  check_question(w.regional_cred_verification_url)
+}
+
+private fn check_server(address: String, path: String, name: String) -> ! {
+  if address == "" {
+    return
+  }
+  for s in SERVERS {
+    if address == s + path or address == "{s}{path}/" {
+      return
+    }
+  }
+  return Invalid("gcp: the file's {name} isn't Amazon's metadata server, http://169.254.169.254{path}")
+}
+
+/*
+  The question goes to Amazon only: signed for somebody else, it would open other doors.
+  "https://sts.\{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+*/
+private fn check_question(address: String) -> ! {
+  for server in ['https://sts.{region}.amazonaws.com', 'https://sts.{region}.amazonaws.com.cn', 'https://sts.{region}.api.aws', "https://sts.amazonaws.com"] {
+    if address == server + QUESTION or address == "{server}/{QUESTION}" {
+      return
+    }
+  }
+  return Invalid("gcp: the file's credential_source.regional_cred_verification_url isn't Amazon's question GetCallerIdentity")
+}
+
+// The signed question, as Google wants it.
+fn subject_token(w: Where, audience: String, settings: Settings) -> String! {
+  let session = session_headers(w, settings)
+  let region = region(w, session, settings)
+  let keys = keys(w, session, settings)
+  question(w, audience, region, keys, time.now())
+}
+
+/*
+  The same with a session of the package aws, which knows more places to find keys:
+  profiles, SSO, containers, Kubernetes.
+*/
+fn from_session(s: aws.Session, audience: String) -> String! {
+  let w = Where(regional_cred_verification_url: 'https://sts.{region}.amazonaws.com' + QUESTION)
+  question(w, audience, checked_region(s.region)?, s.credentials()?, time.now())
+}
+
+private fn question(w: Where, audience: String, region: String, keys: aws.Credentials, now: time.Time) -> String! {
+  let address = w.regional_cred_verification_url.replace('{region}', region)
+
+  // The same address with its path written out, which is what's signed.
+  let whole = address.contains(".com/") or address.contains(".cn/") or address.contains(".aws/") ? address : address.replace("?", "/?")
+  let signed = aws.sign("POST", whole, {"x-goog-cloud-target-resource": audience}, "".to_bytes(), "sts", region, keys, now)
+
+  var headers: List[Header] = []
+  var names = signed.keys()
+  names.sort()
+  for name in names {
+    headers.push(Header(name, signed[name] ?? ""))
+  }
+  url.encode(json.encode(Question(address, "POST", headers)))
+}
+
+// ================================================================ what Amazon's machine says
+
+private fn setting(name: String) -> String {
+  (env.get(name) ?? "").trim()
+}
+
+private fn has_keys() -> Bool {
+  setting("AWS_ACCESS_KEY_ID") != "" and setting("AWS_SECRET_ACCESS_KEY") != ""
+}
+
+private fn region_name() -> String {
+  let first = setting("AWS_REGION")
+  first == "" ? setting("AWS_DEFAULT_REGION") : first
+}
+
+// The headers of the metadata server's second version. None when the environment has
+// everything, so that nobody is asked.
+private fn session_headers(w: Where, settings: Settings) -> Map[String, String]! {
+  if w.imdsv2_session_token_url == "" or has_keys() and region_name() != "" {
+    return {}
+  }
+  let ask = http_client(settings, {"X-aws-ec2-metadata-token-ttl-seconds": "300"})
+  let q = exchange.Question("Amazon's metadata server", w.imdsv2_session_token_url, ask, "PUT")
+  { "X-aws-ec2-metadata-token": q.send(settings)?.trim() }
+}
+
+private fn http_client(settings: Settings, headers: Map[String, String]) -> http.Pending {
+  exchange.client(settings).connect_timeout(settings.metadata_timeout_ms).with_headers(headers)
+}
+
+private fn get(address: String, headers: Map[String, String], settings: Settings) -> String! {
+  exchange.Question("Amazon's metadata server", address, http_client(settings, headers), "GET").send(settings)
+}
+
+private fn region(w: Where, session: Map[String, String], settings: Settings) -> String! {
+  let named = region_name()
+  if named != "" {
+    return checked_region(named)
+  }
+  if w.region_url == "" {
+    return Invalid("gcp: which of Amazon's regions is this? Set AWS_REGION, or region_url in the credentials file")
+  }
+
+  // The zone is the region and a letter: ca-central-1a.
+  let zone = get(w.region_url, session, settings)?.trim()
+  checked_region(zone.slice(0, zone.len() > 0 ? zone.len() - 1 : 0))
+}
+
+// It goes in the name of a server.
+private fn checked_region(name: String) -> String! {
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    let fine = b >= 97 and b <= 122 or b >= 48 and b <= 57 or b == 45
+    if not fine {
+      return Invalid("gcp: Amazon's region has a name like ca-central-1, not {problems.cut(name)}")
+    }
+  }
+  if name == "" {
+    return Invalid("gcp: Amazon's metadata server didn't say the region")
+  }
+  name
+}
+
+private fn keys(w: Where, session: Map[String, String], settings: Settings) -> aws.Credentials! {
+  if has_keys() {
+    return aws.credentials(setting("AWS_ACCESS_KEY_ID"), setting("AWS_SECRET_ACCESS_KEY"), setting("AWS_SESSION_TOKEN"))
+  }
+  if w.url == "" {
+    return Unauthorized("gcp: there are no keys of Amazon: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or url in the credentials file")
+  }
+
+  let role = (get(w.url, session, settings)?.trim().split("\n")[0]).trim()
+  if role == "" {
+    return Unauthorized("gcp: this machine of Amazon's has no role")
+  }
+  let base = w.url.ends_with("/") ? w.url : "{w.url}/"
+  let body = get(base + url.encode(role), session, settings)
+  let k: RoleKeys = json.decode(body) catch _ {
+    return Unavailable("gcp: the keys that Amazon's metadata server gave can't be read")
+  }
+  if k.AccessKeyId == "" or k.SecretAccessKey == "" {
+    return Unavailable("gcp: Amazon's metadata server gave no keys")
+  }
+  aws.credentials(k.AccessKeyId, k.SecretAccessKey, k.Token)
+}

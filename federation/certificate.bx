@@ -1,0 +1,99 @@
+/*
+  certificate: a machine that proves who it is with an X.509 certificate. The
+  certificate is shown while connecting, and it's also the token that is exchanged.
+*/
+
+import base64
+import core.files
+import core.settings.{Settings}
+import env
+import federation.shape.{Certificate}
+import json
+import x509
+
+private type Pair {
+  cert_path: String = ""
+  key_path: String = ""
+}
+
+private type Configs {
+  workload: Pair = Pair()
+}
+
+private type ConfigFile {
+  cert_configs: Configs = Configs()
+}
+
+// The files to show while connecting.
+type Files {
+  certificate: String
+  key: String
+}
+
+fn check(c: Certificate) -> ! {
+  if c.use_default_certificate_config == (c.certificate_config_location != "") {
+    return Invalid("gcp: the file's credential_source.certificate has either certificate_config_location, or use_default_certificate_config: true")
+  }
+}
+
+// Where gcloud and Google's libraries leave the description of the certificate.
+fn usual_place() -> String {
+  let named = (env.get("GOOGLE_API_CERTIFICATE_CONFIG") ?? "").trim()
+  if named != "" {
+    return named
+  }
+  "{gcloud_folder()}/certificate_config.json"
+}
+
+// gcloud's own folder.
+fn gcloud_folder() -> String {
+  let named = (env.get("CLOUDSDK_CONFIG") ?? "").trim()
+  named == "" ? "{env.get("HOME") ?? ""}/.config/gcloud" : named
+}
+
+fn files_of(c: Certificate, settings: Settings) -> Files! {
+  let path = c.use_default_certificate_config ? usual_place() : c.certificate_config_location
+  let text = files.read_limited(path, "the description of the certificate", settings.max_token_answer)
+  let f: ConfigFile = json.decode(text) catch _ {
+    return Invalid("gcp: the description of the certificate, {path}, can't be read")
+  }
+  let pair = f.cert_configs.workload
+  if pair.cert_path == "" or pair.key_path == "" {
+    return Invalid("gcp: {path} needs cert_configs.workload with cert_path and key_path")
+  }
+  Files(pair.cert_path, pair.key_path)
+}
+
+// The certificate and those that signed it, as a JSON list, the machine's own first.
+fn subject_token(c: Certificate, f: Files, settings: Settings) -> String! {
+  let own = blocks(f.certificate, settings)
+  if own.len() == 0 {
+    return Invalid("gcp: there's no certificate in {f.certificate}")
+  }
+  var out = [own[0]]
+  if c.trust_chain_path != "" {
+    let chain = blocks(c.trust_chain_path, settings)
+    for i in 0..chain.len() {
+      if chain[i] != own[0] {
+        out.push(chain[i])
+      } else if i > 0 {
+        return Invalid("gcp: in {c.trust_chain_path}, the machine's own certificate comes first")
+      }
+    }
+  }
+  json.encode(out)
+}
+
+private fn blocks(path: String, settings: Settings) -> List[String]! {
+  let text = files.read_limited(path, "the certificate", settings.max_token_answer)
+  let found = x509.pem_blocks(text) catch _ {
+    return Invalid("gcp: the certificate {path} can't be read")
+  }
+  var out: List[String] = []
+  for b in found {
+    if b.label == x509.CertificateBlock {
+      out.push(base64.encode(b.der))
+    }
+  }
+  out
+}

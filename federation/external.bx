@@ -1,0 +1,215 @@
+/*
+  external: workload identity federation. A program that runs somewhere else (Amazon,
+  Azure, GitHub Actions, a cluster of your own) already has a token that says who it is.
+  Google exchanges it for one of its own, with no key to keep.
+
+  Google's documentation warns about files of this kind: they name what is read, asked
+  or run, and where it goes. Here nothing of it happens unless it's trusted, and the
+  addresses that get a token are Google's (core/addresses.bx).
+*/
+
+import aws
+import core.addresses
+import core.files
+import core.problems
+import core.settings.{Settings}
+import credentials.sts
+import federation.{amazon, certificate, program, shape}
+import http
+import json
+import tokens.exchange
+import tokens.source.{Source, Want}
+import tokens.token.{Token}
+
+// Kinds of tokens that other systems give.
+enum SubjectType {
+  // OpenID Connect: GitHub Actions, GitLab, Azure, Kubernetes, Okta.
+  JwtToken = "urn:ietf:params:oauth:token-type:jwt"
+  IdToken = "urn:ietf:params:oauth:token-type:id_token"
+  Saml2Token = "urn:ietf:params:oauth:token-type:saml2"
+
+  // A signed question to Amazon.
+  AmazonRequest = "urn:ietf:params:aws:token-type:aws4_request"
+
+  // A certificate shown while connecting.
+  CertificateToken = "urn:ietf:params:oauth:token-type:mtls"
+}
+
+// Where the other system's token comes from.
+enum From {
+  // A credentials file says.
+  FromFile(where: shape.Where)
+
+  // Your own function gives it.
+  FromFunction(make: fn() -> String!)
+
+  // Amazon, with the package aws.
+  FromAmazon(session: aws.Session)
+}
+
+type External implements Source {
+  // "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/shop/providers/github"
+  audience: String
+  kind: String
+  from: From
+  token_url: String
+
+  // A client of yours, when the exchange needs one.
+  client_id: String = ""
+  #[Sensitive]
+  client_secret: String = ""
+
+  // The project that pays, for people of a workforce pool.
+  user_project: String = ""
+
+  // The account that will be acted as after this, "" for none: a program is told.
+  account: String = ""
+
+  fn token(self, want: Want) -> Token! {
+    let settings = want.settings
+    var trade = sts.Trade(self.token_url, "", self.kind, self.audience, client_id: self.client_id, client_secret: self.client_secret)
+    if self.user_project != "" and self.client_id == "" {
+      trade.options = json.encode(UserProject(self.user_project))
+    }
+
+    match self.from {
+      FromFunction(make) -> trade.subject_token = given(make)?
+      FromAmazon(session) -> trade.subject_token = amazon.from_session(session, self.audience)?
+      FromFile(w) -> {
+        match w.certificate {
+          some(c) -> {
+            let shown = certificate.files_of(c, settings)
+            trade.subject_token = certificate.subject_token(c, shown, settings)?
+            trade.certificate = shown.certificate
+            trade.certificate_key = shown.key
+          }
+          none -> trade.subject_token = self.subject_token(w, settings)?
+        }
+      }
+    }
+
+    let a = trade.send(want.scopes, want)
+    token.make(a.access_token, a.expires_in, "Google's exchange of tokens")
+  }
+
+  private fn subject_token(self, w: shape.Where, settings: Settings) -> String! {
+    if w.environment_id != "" {
+      return amazon.subject_token(w, self.audience, settings)
+    }
+    match w.executable {
+      some(p) -> return program.subject_token(p, self.audience, self.kind, self.account, settings)
+      none -> {}
+    }
+    if w.file != "" {
+      let text = files.read_limited(w.file, "the token file", settings.max_token_answer)
+      return shape.token_in(text, w.format, "the token file {w.file}")
+    }
+
+    let who = "the address that gives the first token"
+    let ask: http.Pending = exchange.client(settings).with_headers(w.headers)
+    let text = exchange.Question(who, w.url, ask, "GET").send(settings)
+    shape.token_in(text, w.format, "the answer of {who}")
+  }
+}
+
+private type UserProject {
+  userProject: String
+}
+
+private fn given(make: fn() -> String!) -> String! {
+  let text = make()
+  if text.trim() == "" {
+    return Unauthorized("gcp: the function that gives the first token gave none")
+  }
+  text
+}
+
+// ================================================================ reading a file
+
+// The usual address of the exchange.
+fn exchange_address(universe: String) -> String {
+  "https://sts.{universe}/v1/token"
+}
+
+fn read(f: shape.ExternalFile, universe: String, settings: Settings) -> External! {
+  if f.audience == "" or f.subject_token_type == "" {
+    return Invalid("gcp: the credentials file needs audience and subject_token_type")
+  }
+  let address = f.token_url == "" ? exchange_address(universe) : f.token_url
+  addresses.check_secret_address(address, ["sts"], universe, settings.trust, "the file's token_url")
+  if f.workforce_pool_user_project != "" and not f.audience.contains("/workforcePools/") {
+    return Invalid("gcp: the file's workforce_pool_user_project is for workforce pools only")
+  }
+
+  let w = f.credential_source
+  check_source(w, settings)
+  External(
+    f.audience,
+    f.subject_token_type,
+    FromFile(w),
+    address,
+    client_id: f.client_id,
+    client_secret: f.client_secret,
+    user_project: f.workforce_pool_user_project
+  )
+}
+
+// One source, and one that is trusted.
+private fn check_source(w: shape.Where, settings: Settings) -> ! {
+  let trust = settings.trust
+  var ways = 0
+
+  if w.environment_id != "" {
+    // Its addresses can only be Amazon's own.
+    return amazon.check(w)
+  }
+
+  match w.executable {
+    some(p) -> {
+      ways += 1
+      program.check(p)
+      allow(trust.local or trust.programs.contains(p.command), "run", p.command, "programs")
+      if p.output_file != "" {
+        allow(trust.local or trust.files.contains(p.output_file), "use the file", p.output_file, "files")
+      }
+    }
+    none -> {}
+  }
+
+  match w.certificate {
+    some(c) -> {
+      ways += 1
+      certificate.check(c)
+      for path in [c.certificate_config_location, c.trust_chain_path] {
+        if path != "" {
+          allow(trust.local or trust.files.contains(path), "read", path, "files")
+        }
+      }
+    }
+    none -> {}
+  }
+
+  if w.file != "" {
+    ways += 1
+    allow(trust.local or trust.files.contains(w.file), "read", w.file, "files")
+  }
+  if w.url != "" {
+    ways += 1
+    if not w.url.starts_with("https://") and not w.url.starts_with("http://") or addresses.has_blank(w.url) {
+      return Invalid("gcp: the file's credential_source.url isn't an address")
+    }
+    allow(trust.local or trust.addresses.contains(w.url), "ask", w.url, "addresses")
+  }
+  if ways != 1 {
+    return Invalid("gcp: the file's credential_source has one of file, url, executable, certificate and environment_id, not {ways}")
+  }
+}
+
+private fn allow(fine: Bool, what: String, name: String, list: String) -> ! {
+  if not fine {
+    return Forbidden(
+      "gcp: the credentials file wants to {what} {problems.cut(name)}. If that's right, allow it: Trust({list}: [...])",
+      { "wants": name }
+    )
+  }
+}

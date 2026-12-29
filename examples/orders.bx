@@ -1,0 +1,57 @@
+/*
+  orders.bx: a service for Cloud Run that only takes calls of the shop's other services.
+
+    binx run orders.bx            shows what it answers to a stranger
+    binx run orders.bx serve      serves, then curl localhost:8090/orders/7
+
+  The other side is one line: `session.cloud_run("https://orders-abc123-nn.a.run.app")`
+  sends the token that is asked for here.
+*/
+
+import gcp
+import http
+import jwt
+import os
+
+// Its own address on Cloud Run, which the tokens have to be for.
+let MINE = "https://orders-abc123-nn.a.run.app"
+
+type Caller {
+  email: String = ""
+  email_verified: Bool = false
+}
+
+type Order {
+  id: Int
+  city: String
+}
+
+// Who calls: only this account may.
+fn check(req: http.Request, guard: jwt.Guard) -> ! {
+  let header = req.header("authorization") ?? ""
+  if not header.starts_with("Bearer ") {
+    return Unauthorized("say who you are: an ID token of Google's is missing")
+  }
+  let caller: Caller = guard.verify(header.slice(7, header.len()))?.read()
+  if caller.email != "shop@montreal-shop.iam.gserviceaccount.com" or not caller.email_verified {
+    return Forbidden("only the shop may see orders")
+  }
+}
+
+fn show(req: http.Request, guard: jwt.Guard) -> http.Response! {
+  check(req, guard)
+  http.json(Order(req.param("id").int() ?? 0, "Montreal"))
+}
+
+fn main() -> ! {
+  // Google's keys are asked for with the first token, and kept.
+  let guard = gcp.guard(MINE)
+  let app = http.routes().get('/orders/{id}', fn(req) => show(req, guard))
+
+  if os.args().contains("serve") {
+    app.serve(8090)
+    return
+  }
+  let answer = app.answer(http.incoming("GET", "/orders/7"))
+  print("{answer.code}: {answer.body}")
+}

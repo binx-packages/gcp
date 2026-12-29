@@ -1,0 +1,266 @@
+/*
+  keeper: tokens kept for the whole program. One process gets them, so however many ask
+  at the same moment, Google is asked once.
+
+  - A good token is read from a shared table, without asking the keeper.
+  - One that ends soon is still given while a new one is fetched behind it.
+  - One that ended makes everybody wait for the same request.
+  - After a failure, nobody asks again for a moment.
+*/
+
+import core.settings.{Settings}
+import process
+import shared
+import time
+import tokens.source.{Source, Want}
+import tokens.token.{Token}
+
+// A token in the table, and until when it's given without a question, in milliseconds.
+type Entry {
+  token: Token
+  good_until: Int
+}
+
+private enum Ask {
+  // `refused`: a token that an API didn't take, "" for none.
+  Need(want: Want, refused: String, reply: Channel[Token!])
+  Fetched(key: String, got: Token!)
+  Stop
+}
+
+type Keeper {
+  private box: Channel[Ask]
+  private table: shared.Table[String, Entry]
+  private open: shared.Number
+  private settings: Settings
+
+  // A token that's good now.
+  fn token(self, want: Want) -> Token! {
+    match self.table.get(want.key()) {
+      some(k) -> {
+        if now_ms() < k.good_until {
+          return k.token
+        }
+      }
+      none -> {}
+    }
+    self.ask(want, "")
+  }
+
+  // Another token than this one, which an API refused.
+  fn instead_of(self, want: Want, refused: String) -> Token! {
+    self.ask(want, refused)
+  }
+
+  private fn ask(self, want: Want, refused: String) -> Token! {
+    if self.open.get() == 0 {
+      return Unavailable("gcp: this session was closed")
+    }
+    let reply: Channel[Token!] = channel()
+    self.box.send(Need(want, refused, reply))
+    let late: Token! = Unavailable("gcp: the token didn't come in time")
+    reply.receive_within(self.settings.token_limit_ms + 5_000).value() ?? late
+  }
+
+  // Ends the process that keeps the tokens.
+  fn close(self) {
+    if self.open.swap(1, 0) {
+      self.box.send(Stop)
+      self.table.clear()
+    }
+  }
+}
+
+fn start(source: Source, settings: Settings) -> Keeper {
+  let box: Channel[Ask] = channel()
+  let table: shared.Table[String, Entry] = shared.table()
+  spawn keep(source, settings, box, table)
+  Keeper(box, table, shared.number(1), settings)
+}
+
+/*
+  A source whose tokens are kept, for one that others are made with: who acts as another
+  account needs a token of its own for each question to IAM.
+*/
+type Kept implements Source {
+  source: Source
+  keeper: Keeper
+
+  // Whether closing it ends its keeper. No, when a session has the same one.
+  mine: Bool = true
+
+  fn token(self, want: Want) -> Token! {
+    self.keeper.token(want)
+  }
+
+  fn close(self) {
+    if self.mine {
+      self.keeper.close()
+      self.source.close()
+    }
+  }
+}
+
+fn kept(source: Source, settings: Settings) -> Kept {
+  Kept(source, start(source, settings))
+}
+
+// ================================================================ the process
+
+// What the keeper knows of one token.
+private type Slot {
+  token: Token? = none
+  good_until: Int = 0
+  fetching: Bool = false
+  waiting: List[Channel[Token!]] = []
+
+  // After a failure: what it was, and until when nobody asks again.
+  failure: Error? = none
+  rest_until: Int = 0
+}
+
+private fn keep(source: Source, settings: Settings, box: Channel[Ask], table: shared.Table[String, Entry]) {
+  var slots: Map[String, Slot] = {}
+
+  for message in box {
+    let now = now_ms()
+    match message {
+      Need(want, refused, reply) -> {
+        let key = want.key()
+        if slots.len() >= settings.max_tokens and not slots.has(key) {
+          let old = one_to_forget(slots)
+          let _ = slots.remove(old)
+          let _ = table.forget(old)
+        }
+
+        var s = slots[key] ?? Slot()
+        if refused != "" and refused == (s.token ?? Token("")).text {
+          s.token = none
+          s.good_until = 0
+          s.rest_until = 0
+          let _ = table.forget(key)
+        }
+
+        let usable = s.token ?? Token("", 1)
+        if now < s.good_until {
+          reply.send(usable)
+        } else {
+          let resting = now < s.rest_until
+          if not resting {
+            s.failure = none
+          }
+          if not usable.expired() {
+            // Still good for a while: nobody waits.
+            reply.send(usable)
+          } else {
+            match s.failure {
+              some(e) -> reply.send(failed(e))
+              none -> s.waiting.push(reply)
+            }
+          }
+          if not s.fetching and not resting {
+            s.fetching = true
+            spawn watch(source, want, box)
+          }
+        }
+        slots[key] = s
+      }
+
+      Fetched(key, got) -> {
+        var s = slots[key] ?? Slot()
+        s.fetching = false
+        let waiting = s.waiting
+        s.waiting = []
+        match got {
+          ok(t) -> {
+            s.token = t
+            s.good_until = now + good_for(t, settings) * 1000
+            s.rest_until = 0
+            s.failure = none
+            table.put(key, Entry(t, s.good_until))
+          }
+          err(e) -> {
+            s.failure = e
+            s.rest_until = now + settings.token_rest_ms
+          }
+        }
+        for w in waiting {
+          w.send(got)
+        }
+        slots[key] = s
+      }
+
+      Stop -> return
+    }
+  }
+}
+
+private fn failed(e: Error) -> Token! {
+  e
+}
+
+// The first token that isn't on its way, "" when all are.
+private fn one_to_forget(slots: Map[String, Slot]) -> String {
+  for k in slots.keys() {
+    if not (slots[k] ?? Slot()).fetching {
+      return k
+    }
+  }
+  ""
+}
+
+/*
+  How many seconds a token is given without looking for a new one: until a while before
+  its end, but at least three quarters of its life. A token that nobody said the end of
+  is good until an API refuses it.
+*/
+private fn good_for(t: Token, settings: Settings) -> Int {
+  let left = match t.seconds_left() {
+    some(s) -> s
+    none -> return 315_360_000
+  }
+  let early = settings.refresh_before_seconds
+  left - (early < left / 4 ? early : left / 4)
+}
+
+// ================================================================ fetching
+
+// Fetches in a process of its own, and tells the keeper even when that one crashes or
+// never ends: a source can be somebody's own function.
+private fn watch(source: Source, want: Want, box: Channel[Ask]) {
+  let answer: Channel[Token!] = channel(1)
+  let p = spawn fetch(source, want, answer)
+  let ended = process.wait_within(p, want.settings.token_limit_ms)
+  let got = match answer.receive_within(0) {
+    Message(got) -> got
+    _ -> {
+      p.stop()
+      no_token(ended)
+    }
+  }
+  box.send(Fetched(want.key(), got))
+}
+
+private fn no_token(ended: process.Exit?) -> Token! {
+  match ended {
+    some(Crashed(why)) -> Failed("gcp: getting a token crashed: {why}")
+    _ -> Unavailable("gcp: getting a token took too long")
+  }
+}
+
+private fn fetch(source: Source, want: Want, answer: Channel[Token!]) {
+  let got = one(source, want)
+  answer.send(got)
+}
+
+private fn one(source: Source, want: Want) -> Token! {
+  let t = want.audience == "" ? source.token(want)? : source.id_token(want)?
+  if t.expired() {
+    return Unauthorized("gcp: a token that has already ended was given")
+  }
+  t
+}
+
+private fn now_ms() -> Int {
+  time.now().unix_ms()
+}

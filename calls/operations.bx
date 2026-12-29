@@ -1,0 +1,176 @@
+/*
+  operations: work that takes Google minutes. The call that begins it answers at once,
+  with a name to ask about.
+
+    let work = run.request(gcp.Post, path).json(service).start()
+    let made: CloudRunService = work.within(600_000).wait()
+
+  Both kinds are known: that of most APIs (name, done, response) and Compute Engine's
+  (status, error.errors, selfLink).
+*/
+
+import calls.request.{Request}
+import calls.service.{Service}
+import core.addresses
+import core.kinds
+import core.problems
+import json
+import jsonvalue
+import time
+
+// How far the work is.
+type Progress {
+  // Its path: keep it, and `service.operation(path)` asks about it later.
+  path: String
+  done: Bool
+
+  // From 0 to 100, when the service says.
+  percent: Int?
+
+  // What it says about itself, as JSON. `about` gives it as a type of yours.
+  metadata: String
+
+  // What came of it, as JSON.
+  response: String
+
+  fn about[T](self) -> T! {
+    let value: T = json.decode(self.metadata)
+    value
+  }
+}
+
+type Operation {
+  service: Service
+  path: String
+
+  // What the first call said, when it's from one.
+  private first: String = ""
+  private limit_ms: Int = 3_600_000
+  private pause_ms: Int = 1_000
+  private longest_ms: Int = 30_000
+  private tell: (fn(Progress))? = none
+
+  // The most to wait: an hour, unless you say. Google goes on with the work.
+  fn within(self, ms: Int) -> Operation {
+    var o = self
+    o.limit_ms = ms
+    o
+  }
+
+  // The pause before asking again: the first, then half as much more each time, up to
+  // the longest. 1 second and 30, unless you say.
+  fn every(self, first_ms: Int, longest_ms: Int) -> Operation {
+    var o = self
+    o.pause_ms = first_ms > 0 ? first_ms : 1
+    o.longest_ms = longest_ms
+    o
+  }
+
+  // Calls `tell` with each answer, while waiting.
+  fn notice(self, tell: fn(Progress)) -> Operation {
+    var o = self
+    o.tell = tell
+    o
+  }
+
+  // Asks once. The failure of the work is a failure here too.
+  fn progress(self) -> Progress! {
+    let r = self.service.request(kinds.Get, self.path).send()
+    read(r.body, self.path, self.service.name)
+  }
+
+  // Waits until it's done.
+  fn finish(self) -> Progress! {
+    let end = time.now_ms() + self.limit_ms
+    var pause = self.pause_ms
+    var p = self.first == "" ? self.progress()? : read(self.first, self.path, self.service.name)?
+    while true {
+      match self.tell {
+        some(tell) -> tell(p)
+        none -> {}
+      }
+      if p.done {
+        return p
+      }
+      let left = end - time.now_ms()
+      if left <= 0 {
+        return Unavailable("gcp: {self.service.name}: still working on it after {self.limit_ms} ms", {"operation": self.path})
+      }
+      time.sleep(pause < left ? pause : left)
+      pause = pause + pause / 2 < self.longest_ms ? pause + pause / 2 : self.longest_ms
+      p = self.progress()?
+    }
+  }
+
+  // Waits until it's done, and gives what came of it as a type of yours.
+  fn wait[T](self) -> T! {
+    let p = self.finish()
+    let value: T = json.decode(p.response) catch e {
+      return Failed("gcp: {self.service.name}: what came of the work isn't what was expected: {problems.cut(e.message)}")
+    }
+    value
+  }
+
+  // Asks Google to stop. It may finish before.
+  fn cancel(self) -> ! {
+    let _ = self.service.request(kinds.Post, "{self.path}:cancel").safe_to_repeat().send()
+  }
+
+  // Google forgets about it. The work isn't stopped.
+  fn forget(self) -> ! {
+    self.service.delete(self.path)
+  }
+}
+
+// The operation that an answer to `request` names.
+fn started(request: Request, body: String) -> Operation! {
+  let tree = jsonvalue.parse(body) catch _ {
+    return Failed("gcp: {request.service.name}: the answer isn't an operation")
+  }
+  Operation(request.service, path_of(tree, request)?, body)
+}
+
+/*
+  Where to ask about it. Its server is the one that was called, whatever the answer
+  says: only the path of a selfLink is used.
+*/
+private fn path_of(tree: jsonvalue.Value, request: Request) -> String! {
+  let link = problems.text(tree, "selfLink")
+  if link != "" {
+    let from = link.find("://") ?? 0
+    let path = link.slice(link.find("/", from + 3) ?? link.len(), link.len())
+    if not addresses.has_blank(path) and path != "" and not path.contains("..") and not path.contains("?") {
+      return path
+    }
+  }
+
+  let name = problems.text(tree, "name")
+  if name == "" {
+    return Failed("gcp: {request.service.name}: the answer isn't an operation: it has no name")
+  }
+
+  // "projects/shop/operations/7" is asked for in the version that was called: /v2/...
+  let version = request.path.split("/")[1]
+  addresses.path('/{version}/{+name}', {"version": version, "name": name})
+}
+
+private fn read(body: String, path: String, service: String) -> Progress! {
+  let tree = jsonvalue.parse(body) catch _ {
+    return Failed("gcp: {service}: the answer isn't an operation")
+  }
+  match tree.get("error") {
+    some(e) -> return problems.of_operation(service, e, path)
+    none -> {}
+  }
+
+  let done = (tree.get("done") ?? jsonvalue.bool(false)).as_bool() ?? false
+  let about = tree.get("metadata") ?? jsonvalue.empty_object()
+  let percent = tree.get("progress") ?? about.get("progressPercent") ?? about.get("progressPercentage") ?? jsonvalue.string("")
+  Progress(
+    path,
+    done or problems.text(tree, "status") == "DONE",
+    percent.as_int(),
+    about.encode(),
+    (tree.get("response") ?? jsonvalue.empty_object()).encode()
+  )
+}

@@ -1,0 +1,95 @@
+// The other side: checking who calls, and the file of a program that people sign in to.
+
+import fs
+import gcp
+import http
+import jwt
+import tests.pretend
+import time
+
+type Claims {
+  iss: String
+  aud: String
+  exp: Int
+  email: String = "ana@montreal-shop.example.com"
+}
+
+fn test_who_calls() -> ! {
+  let _ = pretend.clean()
+  let key = jwt.rs256(pretend.new_key()?.pem())?.named("k1")
+  let public = key.public().jwk()
+  let keys = "\{\"keys\": [{public}]\}"
+  http.fake_with(fn(s) => http.text(s.url == "https://www.googleapis.com/oauth2/v3/certs" or s.url == "https://www.gstatic.com/iap/verify/public_key-jwk" ? keys : "no"))
+  let end = time.now().unix() + 600
+
+  let mine = "https://orders-abc123-nn.a.run.app"
+  let guard = gcp.guard(mine)
+  for issuer in ["https://accounts.google.com", "accounts.google.com"] {
+    let t = guard.verify(jwt.sign(Claims(issuer, mine, end), key)?)
+    let who: Claims = t.read()
+    assert_eq(who.email, "ana@montreal-shop.example.com")
+  }
+  for bad in [Claims("https://evil.example", mine, end), Claims("https://accounts.google.com", "https://other.example", end), Claims("https://accounts.google.com", mine, 5)] {
+    pretend.assert_has(pretend.failure(guard.verify(jwt.sign(bad, key)?)), "Unauthorized")
+  }
+
+  let shop = "/projects/123/global/backendServices/7"
+  let t = gcp.iap_guard(shop)?.verify(jwt.sign(Claims("https://cloud.google.com/iap", shop, end), key)?)
+  assert_eq(t.issuer, "https://cloud.google.com/iap")
+  pretend.assert_has(pretend.failure(gcp.guard("")), "is checked for an audience")
+  pretend.assert_has(pretend.failure(gcp.iap_guard("")), "is checked for an audience")
+}
+
+let CLIENT = '{"web": {"client_id": "app-1", "client_secret": "shh", "project_id": "shop", "auth_uri": "https://accounts.google.com/o/oauth2/auth", "token_uri": "https://oauth2.googleapis.com/token", "redirect_uris": ["https://shop.example/back"]}}'
+
+fn test_the_file_of_a_client() -> ! {
+  let home = pretend.clean()
+  fs.write("{home}/client.json", CLIENT)
+  let c = gcp.client_file("{home}/client.json", gcp.Settings())
+  assert_eq(c.id, "app-1")
+  assert_eq(c.redirects, ["https://shop.example/back"])
+  assert_eq(c.project, "shop")
+  assert_eq(gcp.client_json(CLIENT.replace("web", "installed"), gcp.Settings())?.secret, "shh")
+
+  let said = fn(text: String) => pretend.failure(gcp.client_json(text, gcp.Settings()))
+  pretend.assert_has(said("["), "isn't the JSON that Google's console gives")
+  pretend.assert_has(said("\{\}"), "has no web or installed client")
+  pretend.assert_has(said(CLIENT.replace("accounts.google.com", "accounts.evil.example")), "the file's auth_uri")
+  pretend.assert_has(said(CLIENT.replace("oauth2.googleapis.com", "evil.example")), "the file's token_uri")
+}
+
+fn test_every_name_has_its_text() {
+  let scopes = [
+    gcp.CloudPlatform, gcp.CloudPlatformReadOnly, gcp.StorageReadOnly, gcp.StorageReadWrite, gcp.StorageFullControl,
+    gcp.BigQueryAccess, gcp.PubSubAccess, gcp.LoggingWrite, gcp.MonitoringWrite, gcp.TraceAppend, gcp.DatastoreAccess,
+    gcp.SqlAdmin, gcp.FirebaseMessaging, gcp.DriveAccess, gcp.DriveReadOnly, gcp.SheetsAccess, gcp.CalendarAccess,
+    gcp.GmailSend, gcp.AdminDirectoryUsers, gcp.EmailAddress
+  ]
+  for s in scopes {
+    pretend.assert_has(s.text(), "https://www.googleapis.com/auth/")
+    assert_eq(s.text().len() > 34, true)
+  }
+  assert_eq(gcp.OpenId.text(), "openid")
+  assert_eq(gcp.OwnScope("x").text(), "x")
+
+  let apis = [
+    gcp.AiPlatform, gcp.ApiKeys, gcp.AppEngine, gcp.ArtifactRegistry, gcp.BigQuery, gcp.BigQueryStorage, gcp.Bigtable,
+    gcp.BigtableAdmin, gcp.CertificateManager, gcp.CloudBuild, gcp.CloudFunctions, gcp.CloudKms, gcp.CloudRun,
+    gcp.CloudScheduler, gcp.CloudSql, gcp.CloudTasks, gcp.CloudTrace, gcp.Compute, gcp.Container, gcp.Dataflow,
+    gcp.Dataproc, gcp.Datastore, gcp.Dlp, gcp.Dns, gcp.DocumentAi, gcp.Drive, gcp.ErrorReporting, gcp.Eventarc,
+    gcp.FirebaseMessages, gcp.Firestore, gcp.GenerativeLanguage, gcp.Iam, gcp.IamCredentials, gcp.Logging,
+    gcp.Memorystore, gcp.Monitoring, gcp.NaturalLanguage, gcp.PubSub, gcp.ResourceManager, gcp.SecretManager,
+    gcp.ServiceUsage, gcp.Sheets, gcp.Spanner, gcp.SpeechToText, gcp.Storage, gcp.TextToSpeech, gcp.Translate,
+    gcp.Vision, gcp.Workflows
+  ]
+  var seen: Map[String, Bool] = {}
+  var emulators = 0
+  for a in apis {
+    seen[a.name()] = true
+    if a.emulator_variable() != "" {
+      emulators += 1
+    }
+  }
+  assert_eq(seen.len(), apis.len())
+  assert_eq(emulators, 7)
+}

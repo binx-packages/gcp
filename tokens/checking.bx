@@ -1,0 +1,33 @@
+/*
+  checking: the other side. A program that receives calls can ask who makes them: an ID
+  token in Authorization (Cloud Run, Pub/Sub's push, Cloud Tasks, Scheduler), or in
+  x-goog-iap-jwt-assertion (Identity-Aware Proxy).
+
+    let google = gcp.guard("https://orders-abc123-nn.a.run.app")
+    let who = google.check(token)?
+*/
+
+import jwks
+import jwt
+
+// Where Google publishes the keys that its tokens are signed with.
+let KEYS = "https://www.googleapis.com/oauth2/v3/certs"
+let IAP_KEYS = "https://www.gstatic.com/iap/verify/public_key-jwk"
+
+// Checks Google's ID tokens for this audience: signature, issuer, audience and time.
+// Google's keys are asked for once, and again when it changes them.
+fn guard(audience: String) -> jwt.Guard! {
+  if audience == "" {
+    return Invalid("gcp: an ID token is checked for an audience: your program's address, or your client's id")
+  }
+  jwks.guard(KEYS)?.issuer("https://accounts.google.com").issuer("accounts.google.com").audience(audience)
+}
+
+// The same for what Identity-Aware Proxy adds to a request. The audience is
+// "/projects/NUMBER/global/backendServices/ID".
+fn iap_guard(audience: String) -> jwt.Guard! {
+  if audience == "" {
+    return Invalid("gcp: the proxy's token is checked for an audience: /projects/NUMBER/global/backendServices/ID")
+  }
+  jwks.guard(IAP_KEYS)?.issuer("https://cloud.google.com/iap").audience(audience)
+}

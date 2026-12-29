@@ -1,0 +1,101 @@
+// People who signed in: gcloud's file, and a company's account.
+
+import gcp
+import http
+import tests.pretend
+
+let FILE = '{"type": "authorized_user", "client_id": "app-1", "client_secret": "shh-secret", "refresh_token": "1//refresh", "quota_project_id": "payer"}'
+
+fn test_a_refresh_token_gives_tokens() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => pretend.token_answer("ya29.person", 3599))
+  let s = gcp.session_from_json(FILE, gcp.AuthorizedUser, pretend.quick())
+  assert_eq(s.token()?.text, "ya29.person")
+  assert_eq(s.quota_project, "payer")
+  let sent = http.sent()[0]
+  assert_eq(sent.url, "https://oauth2.googleapis.com/token")
+  for part in ["grant_type=refresh_token", "client_id=app-1", "client_secret=shh-secret", "refresh_token=1%2F%2Frefresh"] {
+    pretend.assert_has(sent.body, part)
+  }
+  pretend.assert_has(pretend.failure(s.email()), "don't say which account")
+  pretend.assert_has(pretend.failure(s.sign("x".to_bytes())), "can't sign")
+  pretend.assert_has(pretend.failure(s.project()), "which project?")
+}
+
+fn test_a_login_that_ended_says_what_to_do() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text('{"error": "invalid_grant", "error_description": "Token 1//refresh has been expired\\nor revoked."}').status(400))
+  let s = gcp.session_from_json(FILE, gcp.AuthorizedUser, pretend.quick())
+  match s.token() {
+    ok(_) -> panic("it worked")
+    err(e) -> {
+      assert_eq(pretend.kind_of(e), "Unauthorized")
+      assert_eq(gcp.needs_login(e), true)
+      pretend.assert_has(e.message, "gcloud auth application-default login")
+
+      // What the server repeats isn't told.
+      pretend.assert_has(e.message, "Token [hidden] has been expired or revoked.")
+      pretend.assert_lacks("{e.message}{e.fields.values().join(" ")}", "1//refresh")
+    }
+  }
+
+  http.fake_with(fn(_s) => http.text('{"error": "invalid_client"}').status(401))
+  let other = gcp.session_from_json(FILE, gcp.AuthorizedUser, pretend.quick())
+  match other.token() {
+    ok(_) -> panic("it worked")
+    err(e) -> {
+      assert_eq(gcp.needs_login(e), false)
+      pretend.assert_has(e.message, "status 401 [invalid_client]")
+    }
+  }
+}
+
+fn test_a_persons_id_token_is_for_one_program() -> ! {
+  let _ = pretend.clean()
+  let id = pretend.id_token("app-1", 4_102_444_800)
+  http.fake_with(fn(_s) => http.text('{"access_token": "a", "id_token": "' + id + '"}'))
+  let s = gcp.session_from_json(FILE, gcp.AuthorizedUser, pretend.quick())
+  assert_eq(s.id_token("app-1")?.text, id)
+  pretend.assert_has(pretend.failure(s.id_token("https://orders.example")), "Invalid: gcp: a person's credentials can't make an ID token")
+
+  // An answer without a lifetime: an hour.
+  assert_eq((s.token()?.seconds_left() ?? 0) > 3500, true)
+}
+
+fn test_files_that_arent_right() -> ! {
+  let _ = pretend.clean()
+  let q = pretend.quick()
+  pretend.assert_has(pretend.failure(gcp.session_from_json('{"type": "authorized_user"}', gcp.AuthorizedUser, q)), "needs client_id")
+  pretend.assert_has(pretend.failure(gcp.session_from_json('{"type": "authorized_user", "client_id": 1}', gcp.AuthorizedUser, q)), "the credentials file isn't right")
+  let bad = FILE.replace('"quota_project_id"', '"token_uri": "https://evil.example/t", "quota_project_id"')
+  pretend.assert_has(pretend.failure(gcp.session_from_json(bad, gcp.AuthorizedUser, q)), "would send secrets to evil.example")
+
+  var settings = q
+  settings.subject = "ana@montreal-shop.example.com"
+  pretend.assert_has(pretend.failure(gcp.session_from_json(FILE, gcp.AuthorizedUser, settings)), "only a service account can act for a person")
+}
+
+let COMPANY = '{"type": "external_account_authorized_user", "audience": "//iam.googleapis.com/locations/global/workforcePools/shop/providers/okta", "client_id": "app-2", "client_secret": "shh", "refresh_token": "first", "token_url": "https://sts.googleapis.com/v1/oauthtoken"}'
+
+fn test_a_companys_account() -> ! {
+  let _ = pretend.clean()
+
+  // Each answer brings another refresh token, and the old one isn't taken any more.
+  http.fake_with(fn(s) => s.body.contains("refresh_token=first") ? http.text('{"access_token": "one", "expires_in": 1, "refresh_token": "second"}') : s.body.contains("refresh_token=second") ? pretend.token_answer("two", 3600) : http.text('{"error": "invalid_grant"}').status(400))
+  let s = gcp.session_from_json(COMPANY, gcp.ExternalAccountUser, pretend.quick())
+  let first = s.headers()
+  assert_eq(first["authorization"] ?? "", "Bearer one")
+  assert_eq(http.sent()[0].url, "https://sts.googleapis.com/v1/oauthtoken")
+  assert_eq(http.sent()[0].headers["Authorization"] ?? "", "Basic YXBwLTI6c2ho")
+  assert_eq(s.headers_after(first)?["authorization"] ?? "", "Bearer two")
+  pretend.assert_has(pretend.failure(s.id_token("https://orders.example")), "can't make ID tokens")
+
+  http.fake_with(fn(_s) => http.text('{"error": "invalid_grant"}').status(400))
+  let ended = gcp.session_from_json(COMPANY, gcp.ExternalAccountUser, pretend.quick())
+  pretend.assert_has(pretend.failure(ended.token()), "sign in again")
+
+  let q = pretend.quick()
+  pretend.assert_has(pretend.failure(gcp.session_from_json('{"type": "external_account_authorized_user"}', gcp.ExternalAccountUser, q)), "needs client_id, refresh_token and token_url")
+  pretend.assert_has(pretend.failure(gcp.session_from_json('{"type": "external_account_authorized_user", "client_id": 1}', gcp.ExternalAccountUser, q)), "isn't right")
+  pretend.assert_has(pretend.failure(gcp.session_from_json(COMPANY.replace("sts.googleapis.com", "sts.evil.example"), gcp.ExternalAccountUser, q)), "would send secrets to sts.evil.example")
+}

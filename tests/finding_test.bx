@@ -1,0 +1,170 @@
+// Finding credentials without naming them, the project, and Google's own machines.
+
+import env
+import fs
+import gcp
+import http
+import json
+import tests.pretend
+
+let USER = '{"type": "authorized_user", "client_id": "app-1", "client_secret": "s", "refresh_token": "r"}'
+
+fn test_the_variable_comes_first() -> ! {
+  let home = pretend.clean()
+  http.fake({})
+  fs.write("{home}/shop.json", json.encode(pretend.key_json(pretend.new_key()?)))
+  fs.make_dir("{home}/.config/gcloud")
+  fs.write("{home}/.config/gcloud/application_default_credentials.json", USER)
+  env.set("GOOGLE_APPLICATION_CREDENTIALS", "{home}/shop.json")
+  assert_eq(gcp.session()?.kind, gcp.ServiceAccount)
+
+  // One that's named and isn't there is a mistake, not a reason to look further.
+  env.set("GOOGLE_APPLICATION_CREDENTIALS", "{home}/gone.json")
+  pretend.assert_has(pretend.failure(gcp.session()), "NotFound: gcp: the credentials file {home}/gone.json")
+  fs.write("{home}/gone.json", "\{")
+  pretend.assert_has(pretend.failure(gcp.session()), "(in {home}/gone.json)")
+
+  env.set("GOOGLE_APPLICATION_CREDENTIALS", "")
+  assert_eq(gcp.session()?.kind, gcp.AuthorizedUser)
+
+  // gcloud's folder can be another.
+  env.set("CLOUDSDK_CONFIG", "{home}/other")
+  pretend.assert_has(pretend.failure(gcp.session()), "Unauthorized: gcp: there are no credentials. On this computer: `gcloud auth application-default login`")
+  assert_eq(http.sent().len(), 0)
+}
+
+fn test_the_project() -> ! {
+  let home = pretend.clean()
+  http.fake({})
+  env.set("CLOUDSDK_CONFIG", home)
+  let folder = "{home}/configurations"
+  fs.make_dir(folder)
+  fs.write("{folder}/config_default", "[compute]\nproject = no\n\n[core]\naccount = ana@example.com\nproject = from-gcloud\n")
+  let make = fn() -> gcp.Session! => gcp.session_from_json(USER, gcp.AuthorizedUser, pretend.quick())
+
+  // Of gcloud, asked for once.
+  let s = make()
+  assert_eq(s.project()?, "from-gcloud")
+  fs.write("{folder}/config_default", "")
+  assert_eq(s.project()?, "from-gcloud")
+  pretend.assert_has(pretend.failure(make()?.project()), "which project?")
+
+  // gcloud can have several.
+  fs.write("{folder}/config_work", "[core]\nproject=from-work\n")
+  fs.write("{home}/active_config", "work\n")
+  assert_eq(make()?.project()?, "from-work")
+  env.set("CLOUDSDK_ACTIVE_CONFIG_NAME", "../work")
+  pretend.assert_has(pretend.failure(make()?.project()), "which project?")
+  env.set("CLOUDSDK_ACTIVE_CONFIG_NAME", "work")
+  assert_eq(make()?.project()?, "from-work")
+
+  env.set("GCLOUD_PROJECT", "older")
+  assert_eq(make()?.project()?, "older")
+  env.set("GOOGLE_CLOUD_PROJECT", "newer")
+  assert_eq(make()?.project()?, "newer")
+  var settings = pretend.quick()
+  settings.project = "said"
+  settings.quota_project = "payer"
+  let said = gcp.session_from_json(USER, gcp.AuthorizedUser, settings)
+  assert_eq(said.project()?, "said")
+  assert_eq(said.quota_project, "payer")
+  env.set("GOOGLE_CLOUD_QUOTA_PROJECT", "payer-2")
+  assert_eq(make()?.quota_project, "payer-2")
+  assert_eq(make()?.with_quota_project("payer-3").quota_project, "payer-3")
+}
+
+// ================================================================ Google's machines
+
+// The metadata server, as a function.
+fn metadata(s: http.Sent) -> http.Response {
+  let path = s.url.slice((s.url.find("/v1/") ?? 0) + 4, s.url.len())
+  if (s.headers["Metadata-Flavor"] ?? "") != "Google" {
+    return http.text("who asks?").status(403)
+  }
+  let r = if path == "" {
+    http.text("instance/")
+  } else if path == "project/project-id" {
+    http.text("montreal-shop\n")
+  } else if path == "universe/universe-domain" {
+    http.text("").status(404)
+  } else if path.starts_with("instance/service-accounts/default/token?") {
+    pretend.token_answer("ya29.machine", 3599)
+  } else if path == "instance/service-accounts/default/email" {
+    http.text("{pretend.EMAIL}\n")
+  } else if path.starts_with("instance/service-accounts/default/identity?") {
+    http.text(pretend.id_token("https://orders.example", 4_102_444_800) catch _ { "" })
+  } else {
+    http.text("no").status(404)
+  }
+  r.with_header("Metadata-Flavor", "Google")
+}
+
+fn test_a_machine_of_googles() -> ! {
+  let _ = pretend.clean()
+  env.set("NO_GCE_CHECK", "")
+  http.fake_with(metadata)
+  assert_eq(gcp.on_google(), true)
+  let s = gcp.session_with(pretend.quick())
+  assert_eq(s.kind, gcp.MetadataServer)
+  assert_eq(s.universe, "googleapis.com")
+  assert_eq(s.token()?.text, "ya29.machine")
+  assert_eq(s.project()?, "montreal-shop")
+  assert_eq(s.email()?, pretend.EMAIL)
+  assert_eq(s.id_token("https://orders.example")?.expired(), false)
+  assert_eq(gcp.machine("project/project-id")?, "montreal-shop\n")
+  pretend.assert_has(pretend.failure(gcp.machine("instance/zone")), "NotFound")
+  pretend.assert_has(pretend.failure(gcp.machine("../x")), "has a name like instance/zone")
+
+  var urls = ""
+  for one in http.sent() {
+    urls = "{urls}{one.url}\n"
+  }
+  pretend.assert_has(urls, "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token?scopes=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform")
+  pretend.assert_has(urls, "identity?audience=https%3A%2F%2Forders.example&format=full")
+
+  // Another account of the machine, whose name goes in the address.
+  pretend.assert_has(pretend.failure(gcp.session_on_google("../../project", pretend.quick())), "a service account is an email address")
+  let other = gcp.session_on_google("reports@montreal-shop.iam.gserviceaccount.com", pretend.quick())
+  pretend.assert_has(pretend.failure(other.token()), "NotFound")
+}
+
+fn test_the_metadata_server_can_be_elsewhere() -> ! {
+  let _ = pretend.clean()
+  env.set("NO_GCE_CHECK", "")
+  env.set("GCE_METADATA_HOST", "metadata.example:8000")
+  http.fake_with(metadata)
+  assert_eq(gcp.on_google(), true)
+  assert_eq(gcp.machine("project/project-id")?, "montreal-shop\n")
+  assert_eq(http.sent()[0].url, "http://metadata.example:8000/computeMetadata/v1/project/project-id")
+}
+
+fn test_somebody_else_at_the_metadata_address() -> ! {
+  let _ = pretend.clean()
+  env.set("NO_GCE_CHECK", "")
+  http.fake_with(fn(_s) => http.text("hello from the café's router"))
+  assert_eq(gcp.on_google(), false)
+  pretend.assert_has(pretend.failure(gcp.session()), "there are no credentials")
+  pretend.assert_has(pretend.failure(gcp.machine("instance/zone")), "isn't Google's")
+
+  http.fake_with(fn(_s) => Unavailable("no route"))
+  assert_eq(gcp.on_google(), false)
+}
+
+// What the machine says about the universe goes in every address.
+fn test_the_machines_universe() -> ! {
+  let _ = pretend.clean()
+  let said = fn(text: String) => http.fake_with(fn(_s) => http.text(text).with_header("Metadata-Flavor", "Google"))
+  said("example-cloud.goog\n")
+  assert_eq(gcp.session_on_google("default", pretend.quick())?.universe, "example-cloud.goog")
+  said("")
+  assert_eq(gcp.session_on_google("default", pretend.quick())?.universe, "googleapis.com")
+  said("evil.example/?")
+  pretend.assert_has(pretend.failure(gcp.session_on_google("default", pretend.quick())), "the metadata server's universe isn't a name")
+
+  env.set("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "mine.goog")
+  assert_eq(gcp.session_on_google("default", pretend.quick())?.universe, "mine.goog")
+
+  // No project either: a failure that says what to do.
+  http.fake_with(fn(_s) => http.text("").status(404).with_header("Metadata-Flavor", "Google"))
+  pretend.assert_has(pretend.failure(gcp.session_on_google("default", pretend.quick())?.project()), "which project?")
+}

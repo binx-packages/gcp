@@ -1,0 +1,227 @@
+/*
+  addresses: which server gets a secret, and paths made of names from outside.
+
+  An address from a credentials file is compared letter by letter with what is allowed,
+  and never taken apart by one reader and used by another: two readers can disagree about
+  which server https://sts.googleapis.com\@evil.example is.
+*/
+
+import core.settings.{Trust}
+import url
+
+let GOOGLE = "googleapis.com"
+
+// ================================================================ where secrets may go
+
+/*
+  The server of an address that may get secrets, "sts.googleapis.com" or with a port,
+  "tokens.example.qc.ca:8443". Invalid for anything but https:// and a plain name.
+*/
+fn server_of(address: String, what: String) -> String! {
+  if not address.starts_with("https://") {
+    return Invalid("gcp: {what} doesn't start with https://")
+  }
+  let rest = address.slice(8, address.len())
+  let server = rest.slice(0, rest.find("/") ?? rest.len())
+  for i in 0..server.len() {
+    let b = server.byte(i)
+    let fine = is_letter_or_digit(b) or b == 45 or b == 46 or b == 58
+    if not fine {
+      return Invalid("gcp: {what} has a server with something strange in its name")
+    }
+  }
+  if server == "" {
+    return Invalid("gcp: {what} has no server")
+  }
+
+  // What follows goes to the server as it is: no spaces or line breaks.
+  if has_blank(rest) {
+    return Invalid("gcp: {what} has a space or a line break in it")
+  }
+  server
+}
+
+/*
+  Checks an address that will get a secret: its server is one of Google's for this
+  `service` ("sts"), in the universe the credentials belong to, or one that the program
+  allowed in `trust.hosts`. The message never shows the path, where secrets can be.
+*/
+fn check_secret_address(address: String, services: List[String], universe: String, trust: Trust, what: String) -> ! {
+  let server = server_of(address, what)
+  if trust.hosts.contains(server) {
+    return
+  }
+  for service in services {
+    if is_service(server, service, universe) {
+      return
+    }
+  }
+  return Invalid(
+    "gcp: {what} would send secrets to {server}, which isn't Google's. If it's yours, allow it: Trust(hosts: [\"{server}\"])",
+    { "host": server }
+  )
+}
+
+/*
+  Whether a server is this service of Google's: "sts" in googleapis.com is
+  sts.googleapis.com, sts.mtls.googleapis.com, sts.<region>.rep.googleapis.com,
+  sts.<region>.rep.mtls.googleapis.com or <region>-sts.googleapis.com.
+*/
+private fn is_service(server: String, service: String, universe: String) -> Bool {
+  // Where older files send their questions.
+  if service == "accounts" {
+    return server == "accounts.google.com" and universe == GOOGLE
+  }
+  if server == "{service}.{universe}" or server == "{service}.mtls.{universe}" {
+    return true
+  }
+  let after = "-{service}.{universe}"
+  if server.ends_with(after) {
+    return is_region(server.slice(0, server.len() - after.len()))
+  }
+  let before = "{service}."
+  for rep in [".rep.{universe}", ".rep.mtls.{universe}"] {
+    if server.starts_with(before) and server.ends_with(rep) and server.len() > before.len() + rep.len() {
+      return is_region(server.slice(before.len(), server.len() - rep.len()))
+    }
+  }
+  false
+}
+
+// Whether a text can be a region's name: small letters, digits and hyphens.
+fn is_region(text: String) -> Bool {
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    let fine = b >= 97 and b <= 122 or b >= 48 and b <= 57 or b == 45
+    if not fine {
+      return false
+    }
+  }
+  text != "" and not text.starts_with("-") and not text.ends_with("-")
+}
+
+/*
+  Whether a text can be a universe, or the name of another server: letters, digits,
+  hyphens, and at least one point between them.
+*/
+fn is_domain(text: String) -> Bool {
+  let parts = text.split(".")
+  for p in parts {
+    if not is_region(p) {
+      return false
+    }
+  }
+  parts.len() > 1
+}
+
+/*
+  The email address of a service account, for the path of an address. Its id (only
+  digits) will do too.
+*/
+fn check_account(email: String) -> ! {
+  for i in 0..email.len() {
+    let b = email.byte(i)
+    let fine = is_letter_or_digit(b) or b == 64 or b == 46 or b == 45 or b == 95 or b == 58
+    if not fine {
+      return Invalid("gcp: a service account is an email address, like orders@montreal-shop.iam.gserviceaccount.com")
+    }
+  }
+  if email == "" or email.contains("..") or email == "." {
+    return Invalid("gcp: a service account is an email address, like orders@montreal-shop.iam.gserviceaccount.com")
+  }
+}
+
+private fn is_letter_or_digit(b: Int) -> Bool {
+  b >= 97 and b <= 122 or b >= 65 and b <= 90 or b >= 48 and b <= 57
+}
+
+fn has_blank(text: String) -> Bool {
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b <= 32 or b == 127 or b == 92 {
+      return true
+    }
+  }
+  false
+}
+
+// Whether an address is on this computer, where nobody is on the way.
+fn is_here(address: String) -> Bool {
+  let server = authority(address)
+  if server.contains("@") {
+    return false
+  }
+  let name = if server.starts_with("[") { server.slice(0, (server.find("]") ?? 0) + 1) } else { server.split(":")[0] }
+  name == "localhost" or name == "127.0.0.1" or name == "[::1]"
+}
+
+// What is between // and the next /.
+private fn authority(address: String) -> String {
+  let from = (address.find("://") ?? -3) + 3
+  let rest = address.slice(from, address.len())
+  rest.slice(0, rest.find_any(["/", "?", "#"]) ?? rest.len())
+}
+
+// `https://storage.googleapis.com` of a whole address: what decides who gets it.
+fn origin_of(address: String) -> String {
+  let from = address.find("://") ?? 0
+  "{address.slice(0, from)}://{authority(address)}".lower()
+}
+
+fn without_slash(address: String) -> String {
+  address.ends_with("/") ? address.slice(0, address.len() - 1) : address
+}
+
+// ================================================================ paths
+
+/*
+  A path with names in it:
+
+    path('/storage/v1/b/{bucket}/o/{object}', {"bucket": "menus", "object": "été/carte.pdf"})
+    path('/v1/{+name}:access', {"name": "projects/shop/secrets/db/versions/3"})
+
+  Each name becomes one part of the path, whatever is in it: / is written %2F. With a +,
+  the / stay, as in Google's own full names. A name that's empty, `.` or `..` is Invalid:
+  it would lead to something else than what was meant.
+*/
+fn path(template: String, names: Map[String, String]) -> String! {
+  var out: List[String] = []
+  var at = 0
+  while at < template.len() {
+    let open = template.find("\{", at) ?? template.len()
+    out.push(template.slice(at, open))
+    if open == template.len() {
+      break
+    }
+    let close = template.find("\}", open) ?? -1
+    if close < 0 {
+      return Invalid("gcp: the path {template} has a \{ without its \}")
+    }
+
+    let word = template.slice(open + 1, close)
+    let whole = word.starts_with("+")
+    let name = whole ? word.slice(1, word.len()) : word
+    let value = names[name] ?? ""
+    out.push(whole ? several(name, value)? : one(name, value)?)
+    at = close + 1
+  }
+  out.join("")
+}
+
+private fn several(name: String, value: String) -> String! {
+  var out: List[String] = []
+  for p in value.split("/") {
+    out.push(one(name, p)?)
+  }
+  out.join("/")
+}
+
+private fn one(name: String, value: String) -> String! {
+  if value == "" {
+    return Invalid("gcp: {name} is missing, or empty", {name: "is missing"})
+  }
+  if value == "." or value == ".." {
+    return Invalid("gcp: {name} can't be {value}", {name: "can't be {value}"})
+  }
+  url.encode(value)
+}

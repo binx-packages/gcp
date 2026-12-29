@@ -1,0 +1,566 @@
+// Calls: addresses, headers, what is tried again, failures, lists and long work.
+
+import env
+import gcp
+import http
+import retry
+import shared
+import tests.pretend
+
+type Bucket {
+  name: String
+}
+
+fn session() -> gcp.Session! {
+  gcp.session_with_token("ya29.shop", pretend.quick())
+}
+
+fn storage() -> gcp.Service! {
+  session()?.service(gcp.Storage)
+}
+
+fn last() -> http.Sent {
+  let all = http.sent()
+  all[all.len() - 1]
+}
+
+fn test_a_call_says_who_and_what() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text('{"name": "menus"}'))
+  var settings = pretend.quick()
+  settings.agent = "montreal-shop/1.4"
+  settings.quota_project = "payer"
+  let s = gcp.session_with_token("ya29.shop", settings)?.service(gcp.Storage)
+  let path = gcp.path('/storage/v1/b/{bucket}', {"bucket": "menus"})
+  let b: Bucket = s.get(path)
+  assert_eq(b.name, "menus")
+  assert_eq(last().url, "https://storage.googleapis.com/storage/v1/b/menus")
+  assert_eq(last().method, "GET")
+  assert_eq(last().headers["Authorization"] ?? last().headers["authorization"] ?? "", "Bearer ya29.shop")
+  assert_eq(last().headers["x-goog-user-project"] ?? "", "payer")
+  pretend.assert_has(last().headers["x-goog-api-client"] ?? "", "gl-binx/")
+  pretend.assert_has(last().headers["User-Agent"] ?? "", "montreal-shop/1.4 gcp-binx/")
+
+  let r = (
+    s
+    .request(gcp.Post, "/storage/v1/b?x=1")
+    .query("project", "montreal shop")
+    .json(Bucket("été"))
+    .fields("name")
+    .reason("the audit")
+    .quota_user("visitor-7")
+    .if_match("v1")
+    .if_none_match("v2")
+    .header("X-Mine", "a")
+    .timeout(5_000)
+    .send()
+  )
+  assert_eq(r.code, 200)
+  assert_eq(last().url, "https://storage.googleapis.com/storage/v1/b?x=1&project=montreal%20shop&fields=name&quotaUser=visitor-7")
+  assert_eq(last().body, '{"name":"été"}')
+  assert_eq(last().headers["Content-Type"] ?? "", "application/json")
+  assert_eq(last().headers["x-goog-request-reason"] ?? "", "the audit")
+  assert_eq(last().headers["if-match"] ?? "", "v1")
+  assert_eq(last().headers["if-none-match"] ?? "", "v2")
+  assert_eq(last().headers["x-mine"] ?? "", "a")
+
+  let made: Bucket = s.post("/b", Bucket("a"))
+  let put: Bucket = s.put("/b", Bucket("a"))
+  assert_eq(last().method, "PUT")
+  let patched: Bucket = s.patch("/b", Bucket("a"))
+  assert_eq(last().method, "PATCH")
+  assert_eq("{made.name}{put.name}{patched.name}", "menusmenusmenus")
+  s.delete("/b/a")
+  assert_eq(last().method, "DELETE")
+
+  let wrong: Int = s.get("/b") catch e {
+    pretend.assert_has(e.message, "gcp: storage: the answer isn't what was expected")
+    7
+  }
+  assert_eq(wrong, 7)
+  for bad in ["b", "/a b", "/a\nb", "https://evil.example/"] {
+    pretend.assert_has(pretend.failure(s.request(gcp.Get, bad).send()), "a path begins with /")
+  }
+}
+
+fn test_names_in_a_path_stay_names() -> ! {
+  assert_eq(gcp.path('/b/{bucket}/o/{object}', {"bucket": "menus", "object": "été/carte 1?.pdf"})?, "/b/menus/o/%C3%A9t%C3%A9%2Fcarte%201%3F.pdf")
+  assert_eq(gcp.path('/v1/{+name}:access', {"name": "projects/shop/secrets/db"})?, "/v1/projects/shop/secrets/db:access")
+  assert_eq(gcp.path("/plain", {})?, "/plain")
+  for bad in ["", ".", "..", "a/../b", "a//b"] {
+    pretend.assert_has(pretend.failure(gcp.path('/v1/{+name}', {"name": bad})), "Invalid: gcp: name ")
+  }
+  pretend.assert_has(pretend.failure(gcp.path('/v1/{id}', {})), "id is missing")
+  pretend.assert_has(pretend.failure(gcp.path('/v1/{id}', {"id": ".."})), "can't be ..")
+  pretend.assert_has(pretend.failure(gcp.path('/v1/{id', {"id": "x"})), "without its")
+}
+
+// ================================================================ addresses
+
+fn test_other_addresses() -> ! {
+  let _ = pretend.clean()
+  let s = storage()
+  assert_eq(s.in_region("northamerica-northeast1", gcp.Rep)?.address, "https://storage.northamerica-northeast1.rep.googleapis.com")
+  assert_eq(s.in_region("northamerica-northeast1", gcp.RegionFirst)?.address, "https://northamerica-northeast1-storage.googleapis.com")
+  assert_eq(s.private_connect("shop")?.address, "https://storage-shop.p.googleapis.com")
+  assert_eq(s.with_address("https://proxy.example.qc.ca/")?.address, "https://proxy.example.qc.ca")
+  assert_eq(s.with_address("http://localhost:9199")?.address, "http://localhost:9199")
+  assert_eq(s.with_address("http://[::1]:9199")?.address, "http://[::1]:9199")
+  for bad in ["evil.example/", "", "-a", "A"] {
+    pretend.assert_has(pretend.failure(s.in_region(bad, gcp.Rep)), "a region has a name")
+    pretend.assert_has(pretend.failure(s.private_connect(bad)), "endpoint has a name")
+    pretend.assert_has(pretend.failure(s.session.service(gcp.OwnApi(bad))), "a service is the first part")
+  }
+  for bad in ["http://proxy.example.qc.ca", "http://localhost.evil.example", "http://localhost@evil.example", "https://a b", "https://a?b", "ftp://x"] {
+    pretend.assert_has(pretend.failure(s.with_address(bad)), "a service's address begins with https://")
+  }
+
+  // Every service of the list has an address.
+  assert_eq(s.session.service(gcp.OwnApi("videointelligence"))?.address, "https://videointelligence.googleapis.com")
+  assert_eq(s.session.service(gcp.Drive)?.address, "https://www.googleapis.com")
+
+  // With a certificate, Google's addresses for that.
+  var settings = pretend.quick()
+  settings.certificate = "/x.pem"
+  settings.certificate_key = "/y.pem"
+  settings.ca_file = "/ca.pem"
+  http.fake_with(fn(_s) => http.text('{"name": "a"}'))
+  let mtls = gcp.session_with_token("t", settings)?.service(gcp.PubSub)
+  assert_eq(mtls.address, "https://pubsub.mtls.googleapis.com")
+  let b: Bucket = mtls.get("/x")
+  assert_eq(b.name, "a")
+}
+
+fn test_an_emulator_gets_no_credentials() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text('{"name": "a"}'))
+  env.set("STORAGE_EMULATOR_HOST", "localhost:9199")
+  let s = storage()
+  assert_eq(s.address, "http://localhost:9199")
+  let _ = s.request(gcp.Get, "/b").send()
+  assert_eq(last().headers.has("authorization") or last().headers.has("Authorization"), false)
+  assert_eq(s.emulator("https://emulator.example/")?.address, "https://emulator.example")
+  for bad in ["ftp://x", "a b", "a?b"] {
+    pretend.assert_has(pretend.failure(s.emulator(bad)), "an emulator has an address")
+  }
+
+  env.set("STORAGE_EMULATOR_HOST", "")
+  let _ = storage()?.without_credentials().request(gcp.Get, "/b").send()
+  assert_eq(last().url, "https://storage.googleapis.com/b")
+  assert_eq(last().headers.has("authorization") or last().headers.has("Authorization"), false)
+}
+
+fn test_a_service_of_your_own() -> ! {
+  let _ = pretend.clean()
+  let id = pretend.id_token("https://orders-abc123-nn.a.run.app", 4_102_444_800)
+  http.fake_with(fn(s) => s.url.starts_with("https://oauth2.googleapis.com") ? http.text('{"id_token": "' + id + '"}') : http.text('{"name": "ok"}'))
+  let file = '{"type": "service_account", "client_email": "' + pretend.EMAIL + '", "private_key": "KEY"}'
+  let text = file.replace("KEY", pretend.new_key()?.pem().replace("\n", "\\n"))
+  let s = gcp.session_from_json(text, gcp.ServiceAccount, pretend.quick())
+  let orders = s.cloud_run("https://orders-abc123-nn.a.run.app/")
+  let b: Bucket = orders.get("/orders/7")
+  assert_eq(b.name, "ok")
+  assert_eq(last().url, "https://orders-abc123-nn.a.run.app/orders/7")
+  assert_eq(last().headers["authorization"] ?? "", "Bearer {id}")
+  assert_eq(s.own_service("https://shop.example", "client-1")?.address, "https://shop.example")
+  pretend.assert_has(pretend.failure(s.cloud_run("http://orders.example")), "begins with https://")
+}
+
+// ================================================================ trying again
+
+// Answers in turn, the last one again and again.
+fn in_turn(answers: List[http.Response], count: shared.Number) -> http.Response {
+  let n = count.add(1)
+  answers[n <= answers.len() ? n - 1 : answers.len() - 1]
+}
+
+fn answers(list: List[http.Response]) -> shared.Number {
+  let count = shared.number(0)
+  http.fake_with(fn(_s) => in_turn(list, count))
+  count
+}
+
+fn busy(code: Int) -> http.Response {
+  http.text("").status(code)
+}
+
+fn test_only_what_is_safe_is_tried_again() -> ! {
+  let _ = pretend.clean()
+  let good = http.text('{"name": "ok"}')
+  let s = storage()
+  for code in [408, 429, 500, 502, 503, 504] {
+    let count = answers([busy(code), busy(code), good])
+    let b: Bucket = s.get("/b")
+    assert_eq(b.name, "ok")
+    assert_eq(count.get(), 3)
+  }
+
+  // A POST only when it's said to be safe.
+  var count = answers([busy(503), good])
+  pretend.assert_has(pretend.failure(s.request(gcp.Post, "/b").send()), "Unavailable: gcp: storage: status 503")
+  assert_eq(count.get(), 1)
+  count = answers([busy(503), good])
+  assert_eq(s.request(gcp.Post, "/b").safe_to_repeat().send()?.code, 200)
+  assert_eq(count.get(), 2)
+
+  // What won't change isn't asked again.
+  for code in [400, 403, 404, 409, 412, 501] {
+    count = answers([busy(code), good])
+    let _ = pretend.failure(s.request(gcp.Get, "/b").send())
+    assert_eq(count.get(), 1)
+  }
+
+  // The settings' tries, and one call's own.
+  count = answers([busy(503)])
+  let _ = pretend.failure(s.request(gcp.Get, "/b").send())
+  assert_eq(count.get(), 5)
+  count = answers([busy(503)])
+  let _ = pretend.failure(s.request(gcp.Get, "/b").tries(2).send())
+  assert_eq(count.get(), 2)
+
+  // Your own way, of the package retry.
+  count = answers([busy(503)])
+  let mine = session()?.with_retries(retry.constant(1).tries(3)).service(gcp.Storage)
+  let _ = pretend.failure(mine.request(gcp.Get, "/b").send())
+  assert_eq(count.get(), 3)
+}
+
+fn test_waiting_as_long_as_google_says() -> ! {
+  let _ = pretend.clean()
+  let s = storage()
+
+  // Longer than anybody has patience for: a failure at once, which says how long.
+  let count = answers([busy(429).with_header("Retry-After", "3600")])
+  match s.request(gcp.Get, "/b").send() {
+    ok(_) -> panic("it worked")
+    err(e) -> assert_eq(e.fields["retry_ms"] ?? "", "3600000")
+  }
+  assert_eq(count.get(), 1)
+
+  let info = '{"error": {"status": "RESOURCE_EXHAUSTED", "message": "quota", "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "0.050s"}]}}'
+  let twice = answers([http.text(info).status(429), http.text('{"name": "ok"}')])
+  let b: Bucket = s.get("/b")
+  assert_eq(b.name, "ok")
+  assert_eq(twice.get(), 2)
+}
+
+fn refusing(s: http.Sent, count: shared.Number) -> http.Response {
+  count.add(1)
+  (s.headers["authorization"] ?? "") == "Bearer t1" ? http.text('{"error": {"status": "UNAUTHENTICATED", "message": "old"}}').status(401) : http.text('{"name": "ok"}')
+}
+
+fn numbered(count: shared.Number) -> gcp.Token! {
+  gcp.Token("t{count.add(1)}", 4_102_444_800)
+}
+
+// A token taken back: another one, and once more. Nothing was done, so a POST too.
+fn test_a_token_that_was_taken_back() -> ! {
+  let _ = pretend.clean()
+  let calls = shared.number(0)
+  let tokens = shared.number(0)
+  http.fake_with(fn(s) => refusing(s, calls))
+  let s = gcp.session_from_function(fn(_scopes) => numbered(tokens), pretend.quick())?.service(gcp.Storage)
+  assert_eq(s.request(gcp.Post, "/b").send()?.code, 200)
+  assert_eq(calls.get(), 2)
+  assert_eq(tokens.get(), 2)
+
+  http.fake_with(fn(_s) => http.text("").status(401))
+  pretend.assert_has(pretend.failure(s.request(gcp.Get, "/b").send()), "Unauthorized: gcp: storage: status 401")
+  assert_eq(tokens.get(), 3)
+}
+
+fn test_no_answer_and_answers_too_large() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => Unavailable("the cable\nwas cut"))
+  pretend.assert_has(pretend.failure(storage()?.request(gcp.Get, "/b").send()), "Unavailable: gcp: storage gave no answer to use: the cable was cut")
+
+  // A real server, to see the limit of an answer at work.
+  http.stop_faking()
+  let address = pretend.serve(fn(_r) => http.text("x".repeat(100_000)))
+  var settings = pretend.quick()
+  settings.max_answer = 10_000
+  let s = gcp.session_with_token("t", settings)?.service(gcp.Storage)?.with_address(address)
+  pretend.assert_has(pretend.failure(s.request(gcp.Get, "/b").send()), "Invalid: gcp: storage gave no answer to use")
+
+  // Redirects aren't followed: the token would go with them.
+  let moved = pretend.serve(fn(_r) => http.text("").status(302).with_header("Location", "/elsewhere"))
+  pretend.assert_has(pretend.failure(s.with_address(moved)?.request(gcp.Get, "/b").send()), "Failed: gcp: storage: status 302")
+}
+
+// ================================================================ failures
+
+fn fails(code: Int, body: String) -> Error! {
+  http.fake_with(fn(_s) => http.text(body).status(code).with_header("X-Goog-Request-Id", "req-7"))
+  match storage()?.request(gcp.Post, "/b").send() {
+    ok(_) -> panic("it worked")
+    err(e) -> e
+  }
+}
+
+fn google(status: String, more: String) -> String {
+  "\{\"error\": \{\"code\": 400, \"message\": \"no\", \"status\": \"{status}\"{more}\}\}"
+}
+
+fn test_googles_words_and_the_kinds() -> ! {
+  let _ = pretend.clean()
+  let kinds = {
+    "UNAUTHENTICATED": "Unauthorized",
+    "PERMISSION_DENIED": "Forbidden",
+    "NOT_FOUND": "NotFound",
+    "ALREADY_EXISTS": "Conflict",
+    "ABORTED": "Conflict",
+    "FAILED_PRECONDITION": "Conflict",
+    "INVALID_ARGUMENT": "Invalid",
+    "OUT_OF_RANGE": "Invalid",
+    "RESOURCE_EXHAUSTED": "Unavailable",
+    "UNAVAILABLE": "Unavailable",
+    "DEADLINE_EXCEEDED": "Unavailable",
+    "INTERNAL": "Unavailable",
+    "UNIMPLEMENTED": "Failed",
+    "CANCELLED": "Failed",
+    "DATA_LOSS": "Failed",
+    "UNKNOWN": "Invalid"
+  }
+  for word in kinds.keys() {
+    let e = fails(400, google(word, ""))
+    assert_eq("{word} {pretend.kind_of(e)}", "{word} {kinds[word] ?? ""}")
+    assert_eq(e.message, "gcp: storage: no [{word}]")
+    let status = match gcp.status(e) {
+      some(s) -> s.text()
+      none -> "none"
+    }
+    assert_eq(status, word)
+  }
+
+  let codes = {"400": "Invalid", "401": "Unauthorized", "403": "Forbidden", "404": "NotFound", "410": "NotFound", "409": "Conflict", "412": "Conflict", "408": "Unavailable", "429": "Unavailable", "500": "Unavailable", "501": "Failed", "300": "Failed"}
+  for code in codes.keys() {
+    let e = fails(code.to_int() ?? 0, "<html>")
+    assert_eq("{code} {pretend.kind_of(e)}", "{code} {codes[code] ?? ""}")
+    assert_eq(e.fields["status"] ?? "", code)
+    match gcp.status(e) {
+      some(_) -> panic("it isn't Google's word")
+      none -> {}
+    }
+  }
+}
+
+fn test_everything_that_google_says() -> ! {
+  let _ = pretend.clean()
+  let details = '[
+    {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "SERVICE_DISABLED", "domain": "googleapis.com", "metadata": {"service": "storage", "n": 5}},
+    {"@type": "type.googleapis.com/google.rpc.BadRequest", "fieldViolations": [{"field": "name", "description": "too long"}]},
+    {"@type": "type.googleapis.com/google.rpc.Help", "links": [{"url": "https://console.example"}]},
+    {"@type": "type.googleapis.com/google.rpc.Help"},
+    {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{"description": "100 a day"}]},
+    {"@type": "type.googleapis.com/google.rpc.PreconditionFailure"},
+    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "soon"},
+    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "xs"},
+    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "-5s"},
+    {"@type": "type.googleapis.com/google.rpc.RequestInfo", "requestId": "inside"},
+    {"@type": "type.googleapis.com/google.rpc.LocalizedMessage", "message": "désactivé"},
+    {"@type": "something/new"}
+  ]'
+  let e = fails(403, google("PERMISSION_DENIED", ", \"details\": {details}"))
+  let wanted = {"code": "PERMISSION_DENIED", "status": "403", "reason": "SERVICE_DISABLED", "domain": "googleapis.com", "meta.service": "storage", "field.name": "too long", "help": "https://console.example", "violation": "100 a day", "request_id": "req-7", "localized": "désactivé"}
+  assert_eq(e.fields, wanted)
+
+  // The older form, and one inside a list.
+  let old = fails(403, '[{"error": {"code": 403, "message": "slow\\r\\ndown", "errors": [{"reason": "rateLimitExceeded", "domain": "usageLimits", "location": "x"}]}}]')
+  assert_eq(pretend.kind_of(old), "Unavailable")
+  assert_eq(old.fields["reason"] ?? "", "rateLimitExceeded")
+  assert_eq(old.fields["location"] ?? "", "x")
+  assert_eq(old.message, "gcp: storage: slow  down")
+  assert_eq(pretend.kind_of(fails(403, '{"error": {"errors": [{"reason": "forbidden"}]}}')?), "Forbidden")
+
+  // An answer that wants to fill the memory, or the log.
+  var many: List[String] = []
+  for i in 0..200 {
+    many.push("\{\"field\": \"f{i}\", \"description\": \"a{"é".repeat(1_200)}\"\}")
+  }
+  let big = fails(400, google("INVALID_ARGUMENT", ", \"details\": [\{\"@type\": \"BadRequest\", \"fieldViolations\": [{many.join(",")}]\}]"))
+  assert_eq(big.fields.len() <= 53, true)
+  assert_eq((big.fields["field.f1"] ?? "").len() <= 1_003, true)
+  pretend.assert_has(big.fields["field.f1"] ?? "", "é...")
+  let deep = fails(400, "[".repeat(100_000))
+  assert_eq(deep.message, "gcp: storage: status 400")
+}
+
+fn test_nothing_new() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text("").status(304))
+  match storage()?.request(gcp.Get, "/b").if_none_match("v1").send() {
+    ok(_) -> panic("it worked")
+    err(e) -> assert_eq(gcp.is_unchanged(e), true)
+  }
+  assert_eq(gcp.is_unchanged(Failed("x")), false)
+}
+
+// ================================================================ lists
+
+type Secrets {
+  names: List[String] = []
+}
+
+fn paged(s: http.Sent) -> http.Response {
+  if s.url.contains("pageToken=a%2Fb") {
+    return http.text('{"names": ["c"], "pageToken": "last"}')
+  }
+  if s.url.contains("pageToken=last") {
+    return http.text('{"names": ["d"]}')
+  }
+  http.text('{"names": ["a", "b"], "nextPageToken": "a/b"}')
+}
+
+fn test_a_list_in_parts() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(paged)
+  var pages = storage()?.pages("/secrets").size(2).max_results(2).query("filter", "x")
+  var names: List[String] = []
+  while true {
+    let page: Secrets? = pages.next()
+    match page {
+      some(p) -> names.append(p.names)
+      none -> break
+    }
+  }
+  assert_eq(names, ["a", "b", "c", "d"])
+  assert_eq(http.sent()[0].url, "https://storage.googleapis.com/secrets?pageSize=2&maxResults=2&filter=x")
+  assert_eq(http.sent().len(), 3)
+
+  // From a mark that was kept.
+  var again = storage()?.request(gcp.Get, "/secrets").pages().starting_at("a/b")
+  let first: Secrets? = again.next()
+  assert_eq((first ?? Secrets()).names, ["c"])
+  assert_eq(again.mark(), "last")
+}
+
+fn test_lists_that_never_end() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => http.text('{"nextPageToken": "same"}'))
+  var pages = storage()?.pages("/x")
+  let _first: Secrets? = pages.next()
+  let round: Secrets?! = pages.next()
+  pretend.assert_has(pretend.failure(round), "the list goes round")
+
+  let count = shared.number(0)
+  http.fake_with(fn(_s) => http.text("\{\"nextPageToken\": \"p{count.add(1)}\"\}"))
+  var endless = storage()?.pages("/x").at_most(2)
+  let _: Secrets? = endless.next()
+  let _: Secrets? = endless.next()
+  let more: Secrets?! = endless.next()
+  pretend.assert_has(pretend.failure(more), "more than 2 pages")
+
+  http.fake_with(fn(_s) => http.text("[]"))
+  var wrong = storage()?.pages("/x")
+  let bad: Secrets?! = wrong.next()
+  pretend.assert_has(pretend.failure(bad), "the page isn't what was expected")
+}
+
+// ================================================================ long work
+
+type Meta {
+  progressPercent: Int = 0
+}
+
+fn work(count: shared.Number, s: http.Sent) -> http.Response {
+  if s.method == "POST" and s.url.ends_with(":cancel") or s.method == "DELETE" {
+    return http.text("\{\}")
+  }
+  let n = count.add(1)
+  if n < 4 {
+    return http.text("\{\"name\": \"projects/shop/operations/7\", \"metadata\": \{\"progressPercent\": {n * 25}\}\}")
+  }
+  http.text('{"name": "projects/shop/operations/7", "done": true, "response": {"name": "ready"}}')
+}
+
+fn test_work_that_takes_a_while() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  let told = shared.number(0)
+  http.fake_with(fn(s) => work(count, s))
+  let run = session()?.service(gcp.CloudRun)
+  let o = run.request(gcp.Post, "/v2/projects/shop/services").json(Bucket("a")).start()
+  assert_eq(o.path, "/v2/projects/shop/operations/7")
+  let done: Bucket = o.every(1, 2).notice(fn(p) => told.set(p.percent ?? 100)).wait()
+  assert_eq(done.name, "ready")
+  assert_eq(told.get(), 100)
+  assert_eq(last().url, "https://run.googleapis.com/v2/projects/shop/operations/7")
+
+  // Later, by its path.
+  let later = run.operation(o.path)
+  assert_eq(later.progress()?.done, true)
+  assert_eq(later.finish()?.response, '{"name":"ready"}')
+  later.cancel()
+  assert_eq(last().url, "https://run.googleapis.com/v2/projects/shop/operations/7:cancel")
+  later.forget()
+  assert_eq(last().method, "DELETE")
+  let wrong: Int = later.wait() catch e {
+    pretend.assert_has(e.message, "what came of the work isn't")
+    3
+  }
+  assert_eq(wrong, 3)
+
+  http.fake_with(fn(_s) => http.text('{"name": "x", "metadata": {"progressPercent": 40}}'))
+  let slow = run.operation("/v2/x")
+  let about: Meta = slow.progress()?.about()
+  assert_eq(about.progressPercent, 40)
+  pretend.assert_has(pretend.failure(slow.within(20).every(0, 5).finish()), "Unavailable: gcp: run: still working on it after 20 ms")
+}
+
+fn test_work_of_compute_engine() -> ! {
+  let _ = pretend.clean()
+  let compute = session()?.service(gcp.Compute)
+  let start = fn(body: String) => http.fake_with(fn(_s) => http.text(body))
+  let path = "/compute/v1/projects/shop/zones/z/instances"
+
+  start('{"name": "op-1", "status": "DONE", "progress": 100, "selfLink": "https://www.googleapis.com/compute/v1/projects/shop/zones/z/operations/op-1"}')
+  let o = compute.request(gcp.Post, path).start()
+  assert_eq(o.path, "/compute/v1/projects/shop/zones/z/operations/op-1")
+  assert_eq(o.finish()?.percent ?? 0, 100)
+
+  // Only the path of a link counts, and only a plain one.
+  for link in ["https://evil.example", "https://evil.example/a b", "https://evil.example/../x", "nothing", "https://evil.example/a?b"] {
+    start("\{\"name\": \"op-1\", \"selfLink\": \"{link}\"\}")
+    assert_eq(compute.request(gcp.Post, "/v1/x").start()?.path, "/v1/op-1")
+  }
+  start('{"selfLink": ""}')
+  pretend.assert_has(pretend.failure(compute.request(gcp.Post, path).start()), "it has no name")
+  start("[")
+  pretend.assert_has(pretend.failure(compute.request(gcp.Post, path).start()), "the answer isn't an operation")
+  pretend.assert_has(pretend.failure(compute.operation("/v1/x").progress()), "the answer isn't an operation")
+
+  start('{"name": "o", "status": "DONE", "error": {"errors": [{"code": "RESOURCE_NOT_FOUND", "message": "no disk"}]}}')
+  pretend.assert_has(pretend.failure(compute.operation("/v1/x").progress()), "Failed: gcp: compute: the work failed: no disk [RESOURCE_NOT_FOUND]")
+  start('{"name": "o", "done": true, "error": {"code": 7, "message": "not yours", "details": [{"@type": "ErrorInfo", "reason": "R"}]}}')
+  match compute.operation("/v1/x").finish() {
+    ok(_) -> panic("it worked")
+    err(e) -> {
+      assert_eq(pretend.kind_of(e), "Forbidden")
+      assert_eq(e.fields["code"] ?? "", "PERMISSION_DENIED")
+      assert_eq(e.fields["reason"] ?? "", "R")
+      assert_eq(e.fields["operation"] ?? "", "/v1/x")
+    }
+  }
+}
+
+// ================================================================ tracing
+
+fn test_tracing() -> ! {
+  let _ = pretend.clean()
+  let heard: Channel[String] = channel(20)
+  let s = session()?.traced(fn(names) => told(heard, names.join(" ")), fn(span, names) => heard.send("{span}: {names.join(" ")}"))
+  let _ = answers([busy(503), http.text("x")])
+  let _ = s.service(gcp.Storage)?.request(gcp.Get, "/b?secret=1").send()
+  assert_eq(heard.receive() ?? "", "rpc.system gcp-api rpc.service storage http.request.method GET server.address https://storage.googleapis.com url.path /b")
+  assert_eq(heard.receive() ?? "", "span: http.response.status_code 200")
+
+  http.fake_with(fn(_s) => http.text(google("NOT_FOUND", "")).status(404).with_header("x-goog-request-id", "r1"))
+  let _ = pretend.failure(s.service(gcp.Storage)?.request(gcp.Get, "/b").attempt())
+  let _ = heard.receive()
+  pretend.assert_has(heard.receive() ?? "", "span: error.type NOT_FOUND error.message gcp: storage: no [NOT_FOUND] http.response.status_code 404 gcp.request_id r1")
+}
+
+fn told(heard: Channel[String], text: String) -> String {
+  heard.send(text)
+  "span"
+}

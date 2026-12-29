@@ -1,0 +1,192 @@
+// Keeping tokens: once for everybody, renewed before the end, and sources that fail,
+// crash or never answer.
+
+import gcp
+import http
+import shared
+import tests.pretend
+import time
+import tokens.source.{Want}
+import tokens.keeper.{start}
+
+fn in_seconds(n: Int) -> Int {
+  time.now().unix() + n
+}
+
+// A source that counts, and gives tokens that live `lives` seconds.
+fn counting(count: shared.Number, lives: Int, takes_ms: Int) -> gcp.Token! {
+  let n = count.add(1)
+  time.sleep(takes_ms)
+  gcp.Token("t{n}", in_seconds(lives))
+}
+
+fn ask(s: gcp.Session, out: Channel[String]) {
+  match s.token() {
+    ok(t) -> out.send(t.text)
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn test_asked_once_for_everybody() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  let s = gcp.session_from_function(fn(_scopes) => counting(count, 3600, 50), pretend.quick())
+  let out: Channel[String] = channel(50)
+  for _ in 0..50 {
+    spawn ask(s, out)
+  }
+  for _ in 0..50 {
+    assert_eq(out.receive() ?? "", "t1")
+  }
+  assert_eq(count.get(), 1)
+
+  // Other scopes are another token, and an ID token another.
+  assert_eq(s.with_scopes([gcp.OpenId]).token()?.text, "t2")
+  assert_eq(s.token()?.text, "t1")
+  s.close()
+}
+
+// Near its end, the old one is given while the new one is on its way.
+fn test_renewed_before_the_end() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  var settings = pretend.quick()
+  let k = start(gcp_source(count, 2), settings)
+  let want = Want("a", settings: settings)
+  assert_eq(k.token(want)?.text, "t1")
+
+  // Its good part is three quarters of two seconds, in whole seconds.
+  time.sleep(2_100)
+  let next = k.token(want)
+  assert_eq(next.text == "t1", false)
+  k.close()
+
+  // With a life long enough to see it: refreshed from the first moment.
+  settings.refresh_before_seconds = 225
+  let long = start(gcp_source(count, 4), settings)
+  let first = long.token(want)?.text
+  time.sleep(3_050)
+  assert_eq(long.token(want)?.text, first)
+  time.sleep(100)
+  assert_eq(long.token(want)?.text == first, false)
+  long.close()
+}
+
+type Counting implements gcp.Source {
+  count: shared.Number
+  lives: Int
+
+  fn token(self, _want: gcp.Want) -> gcp.Token! {
+    counting(self.count, self.lives, 0)
+  }
+}
+
+fn gcp_source(count: shared.Number, lives: Int) -> Counting {
+  Counting(count, lives)
+}
+
+fn test_a_refused_token_is_replaced() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  let s = gcp.session_from_function(fn(_scopes) => counting(count, 3600, 0), pretend.quick())
+  let first = s.headers()
+  assert_eq(first["authorization"] ?? "", "Bearer t1")
+  assert_eq(s.headers_after(first)?["authorization"] ?? "", "Bearer t2")
+
+  // Said again by somebody late: there's a newer one already.
+  assert_eq(s.headers_after(first)?["authorization"] ?? "", "Bearer t2")
+  assert_eq(s.headers_after({})?["authorization"] ?? "", "Bearer t2")
+  assert_eq(count.get(), 2)
+}
+
+fn broken(count: shared.Number, how: String) -> gcp.Token! {
+  let n = count.add(1)
+  if how == "crash" {
+    let xs: List[Int] = []
+    print(xs[n])
+  }
+  if how == "hang" {
+    time.sleep(60_000)
+  }
+  Unavailable("no network ({n})")
+}
+
+fn test_a_failure_is_shared_for_a_moment() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  var settings = pretend.quick()
+  settings.token_rest_ms = 300
+  let s = gcp.session_from_function(fn(_scopes) => broken(count, "fail"), settings)
+  for _ in 0..5 {
+    assert_eq(pretend.failure(s.token()), "Unavailable: no network (1)")
+  }
+  time.sleep(350)
+  assert_eq(pretend.failure(s.token()), "Unavailable: no network (2)")
+}
+
+fn test_a_source_that_crashes_or_hangs() -> ! {
+  let _ = pretend.clean()
+  var settings = pretend.quick()
+  settings.token_limit_ms = 100
+  let crash = gcp.session_from_function(fn(_scopes) => broken(shared.number(0), "crash"), settings)
+  pretend.assert_has(pretend.failure(crash.token()), "Failed: gcp: getting a token crashed")
+  let hang = gcp.session_from_function(fn(_scopes) => broken(shared.number(0), "hang"), settings)
+  assert_eq(pretend.failure(hang.token()), "Unavailable: gcp: getting a token took too long")
+}
+
+// A program that asks for an ID token per customer doesn't fill the memory.
+fn test_a_limit_of_tokens() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  var settings = pretend.quick()
+  settings.max_tokens = 2
+  let k = start(gcp_source(count, 3600), settings)
+  for name in ["a", "b", "c"] {
+    let _ = k.token(Want(name, settings: settings))
+  }
+  assert_eq(count.get(), 3)
+
+  // The oldest was forgotten, the others weren't.
+  assert_eq(k.token(Want("b", settings: settings))?.text, "t2")
+  assert_eq(k.token(Want("c", settings: settings))?.text, "t3")
+  assert_eq(k.token(Want("a", settings: settings))?.text, "t4")
+
+  // While all of them are on their way, there's none to forget.
+  settings.max_tokens = 1
+  let slow = gcp.session_from_function(fn(_scopes) => counting(shared.number(0), 3600, 100), settings)
+  let out: Channel[String] = channel(2)
+  spawn ask(slow, out)
+  spawn ask(slow.with_scopes([gcp.OpenId]), out)
+  assert_eq(out.receive() ?? "", "t1")
+  assert_eq(out.receive() ?? "", "t1")
+}
+
+// A session whose token server always says this. The answer is ready before the session:
+// the process that keeps its tokens has only the answers that were there when it began.
+fn answered(body: String) -> gcp.Session! {
+  http.fake_with(fn(_s) => http.text(body))
+  gcp.session_from_json('{"type": "authorized_user", "client_id": "app-1", "client_secret": "s", "refresh_token": "r"}', gcp.AuthorizedUser, pretend.quick())
+}
+
+// What a token server's silence says has no secret in it.
+fn test_a_token_server_that_doesnt_answer() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => Unavailable("no way to send {s.body}"))
+  let file = '{"type": "authorized_user", "client_id": "app-1", "client_secret": "secret-1", "refresh_token": "refresh-1"}'
+  let said = pretend.failure(gcp.session_from_json(file, gcp.AuthorizedUser, pretend.quick())?.token())
+  pretend.assert_has(said, "Unavailable: gcp: the token server gave no answer to use: no way to send")
+  pretend.assert_lacks(said, "secret-1")
+  pretend.assert_lacks(said, "refresh-1")
+  assert_eq(http.sent().len(), 5)
+}
+
+fn test_times_that_cant_be() -> ! {
+  let _ = pretend.clean()
+
+  // Beyond any number of seconds: a day.
+  assert_eq((answered('{"access_token": "a", "expires_in": 9223372036854775807}')?.token()?.seconds_left() ?? 0) <= 86_400, true)
+  pretend.assert_has(pretend.failure(answered("<html>")?.token()), "something that isn't a token")
+  pretend.assert_has(pretend.failure(answered('{"access_token": "a", "expires_in": -5}')?.token()), "has already expired")
+  assert_eq(gcp.Token("x", 5).expired(), true)
+  pretend.assert_has(pretend.failure(gcp.session_from_function(fn(_s) => gcp.Token("x", 5), pretend.quick())?.token()), "Unauthorized: gcp: a token that has already ended was given")
+}

@@ -1,0 +1,273 @@
+/*
+  kinds: the choices that are known, as enums, so that the editor offers them.
+*/
+
+// ================================================================ what credentials are
+
+// The kinds of credentials. The text is what a credentials file says in `type`.
+enum Kind {
+  ServiceAccount = "service_account"
+  AuthorizedUser = "authorized_user"
+  ExternalAccount = "external_account"
+  ExternalAccountUser = "external_account_authorized_user"
+  ImpersonatedServiceAccount = "impersonated_service_account"
+  GdchServiceAccount = "gdch_service_account"
+
+  // These have no file.
+  MetadataServer = "metadata_server"
+  ApiKey = "api_key"
+  GivenToken = "given_token"
+  OwnSource = "own_source"
+  Anonymous = "anonymous"
+}
+
+/*
+  What a token may be used for. `CloudPlatform` covers every Google Cloud service: what
+  the account may do there is for IAM to say. The others ask for less.
+*/
+enum Scope {
+  CloudPlatform
+  CloudPlatformReadOnly
+  StorageReadOnly
+  StorageReadWrite
+  StorageFullControl
+  BigQueryAccess
+  PubSubAccess
+  LoggingWrite
+  MonitoringWrite
+  TraceAppend
+  DatastoreAccess
+  SqlAdmin
+  FirebaseMessaging
+  DriveAccess
+  DriveReadOnly
+  SheetsAccess
+  CalendarAccess
+  GmailSend
+  AdminDirectoryUsers
+  OpenId
+  EmailAddress
+
+  // Any other: its whole address.
+  OwnScope(address: String)
+
+  fn text(self) -> String {
+    match self {
+      OpenId -> "openid"
+      OwnScope(address) -> address
+      CloudPlatform -> full("cloud-platform")
+      CloudPlatformReadOnly -> full("cloud-platform.read-only")
+      StorageReadOnly -> full("devstorage.read_only")
+      StorageReadWrite -> full("devstorage.read_write")
+      StorageFullControl -> full("devstorage.full_control")
+      BigQueryAccess -> full("bigquery")
+      PubSubAccess -> full("pubsub")
+      LoggingWrite -> full("logging.write")
+      MonitoringWrite -> full("monitoring.write")
+      TraceAppend -> full("trace.append")
+      DatastoreAccess -> full("datastore")
+      SqlAdmin -> full("sqlservice.admin")
+      FirebaseMessaging -> full("firebase.messaging")
+      DriveAccess -> full("drive")
+      DriveReadOnly -> full("drive.readonly")
+      SheetsAccess -> full("spreadsheets")
+      CalendarAccess -> full("calendar")
+      GmailSend -> full("gmail.send")
+      AdminDirectoryUsers -> full("admin.directory.user")
+      EmailAddress -> full("userinfo.email")
+    }
+  }
+}
+
+private fn full(name: String) -> String {
+  "https://www.googleapis.com/auth/{name}"
+}
+
+// The scopes as Google wants them: their texts, with a space between.
+fn scopes_text(scopes: List[Scope]) -> String {
+  var out: List[String] = []
+  for s in scopes {
+    out.push(s.text())
+  }
+  out.join(" ")
+}
+
+// ================================================================ calls
+
+// The methods of HTTP that Google's APIs use.
+enum Method {
+  Get = "GET"
+  Head = "HEAD"
+  Post = "POST"
+  Put = "PUT"
+  Patch = "PATCH"
+  Delete = "DELETE"
+
+  // Whether doing it twice is doing it once, by HTTP's own rules.
+  fn is_repeatable(self) -> Bool {
+    self != Post and self != Patch
+  }
+}
+
+/*
+  Google's services, by the name in their address: `Storage` is
+  https://storage.googleapis.com.
+*/
+enum Api {
+  AiPlatform
+  ApiKeys
+  AppEngine
+  ArtifactRegistry
+  BigQuery
+  BigQueryStorage
+  Bigtable
+  BigtableAdmin
+  CertificateManager
+  CloudBuild
+  CloudFunctions
+  CloudKms
+  CloudRun
+  CloudScheduler
+  CloudSql
+  CloudTasks
+  CloudTrace
+  Compute
+  Container
+  Dataflow
+  Dataproc
+  Datastore
+  Dlp
+  Dns
+  DocumentAi
+  Drive
+  ErrorReporting
+  Eventarc
+  FirebaseMessages
+  Firestore
+  GenerativeLanguage
+  Iam
+  IamCredentials
+  Logging
+  Memorystore
+  Monitoring
+  NaturalLanguage
+  PubSub
+  ResourceManager
+  SecretManager
+  ServiceUsage
+  Sheets
+  Spanner
+  SpeechToText
+  Storage
+  TextToSpeech
+  Translate
+  Vision
+  Workflows
+
+  // Any other: the first part of its address, "videointelligence".
+  OwnApi(name: String)
+
+  // The first part of the service's address.
+  fn name(self) -> String {
+    match self {
+      OwnApi(name) -> name
+      AiPlatform -> "aiplatform"
+      ApiKeys -> "apikeys"
+      AppEngine -> "appengine"
+      ArtifactRegistry -> "artifactregistry"
+      BigQuery -> "bigquery"
+      BigQueryStorage -> "bigquerystorage"
+      Bigtable -> "bigtable"
+      BigtableAdmin -> "bigtableadmin"
+      CertificateManager -> "certificatemanager"
+      CloudBuild -> "cloudbuild"
+      CloudFunctions -> "cloudfunctions"
+      CloudKms -> "cloudkms"
+      CloudRun -> "run"
+      CloudScheduler -> "cloudscheduler"
+      CloudSql -> "sqladmin"
+      CloudTasks -> "cloudtasks"
+      CloudTrace -> "cloudtrace"
+      Compute -> "compute"
+      Container -> "container"
+      Dataflow -> "dataflow"
+      Dataproc -> "dataproc"
+      Datastore -> "datastore"
+      Dlp -> "dlp"
+      Dns -> "dns"
+      DocumentAi -> "documentai"
+      Drive -> "www"
+      ErrorReporting -> "clouderrorreporting"
+      Eventarc -> "eventarc"
+      FirebaseMessages -> "fcm"
+      Firestore -> "firestore"
+      GenerativeLanguage -> "generativelanguage"
+      Iam -> "iam"
+      IamCredentials -> "iamcredentials"
+      Logging -> "logging"
+      Memorystore -> "redis"
+      Monitoring -> "monitoring"
+      NaturalLanguage -> "language"
+      PubSub -> "pubsub"
+      ResourceManager -> "cloudresourcemanager"
+      SecretManager -> "secretmanager"
+      ServiceUsage -> "serviceusage"
+      Sheets -> "sheets"
+      Spanner -> "spanner"
+      SpeechToText -> "speech"
+      Storage -> "storage"
+      TextToSpeech -> "texttospeech"
+      Translate -> "translate"
+      Vision -> "vision"
+      Workflows -> "workflows"
+    }
+  }
+
+  // The variable that Google's own tools set for the service's emulator, "" for none.
+  fn emulator_variable(self) -> String {
+    match self {
+      Bigtable, BigtableAdmin -> "BIGTABLE_EMULATOR_HOST"
+      Datastore -> "DATASTORE_EMULATOR_HOST"
+      Firestore -> "FIRESTORE_EMULATOR_HOST"
+      PubSub -> "PUBSUB_EMULATOR_HOST"
+      Spanner -> "SPANNER_EMULATOR_HOST"
+      Storage -> "STORAGE_EMULATOR_HOST"
+      _ -> ""
+    }
+  }
+}
+
+// How a service names its addresses in one region: each service knows only some of
+// them, and its documentation says which.
+enum RegionalAddress {
+  // https://storage.northamerica-northeast1.rep.googleapis.com
+  Rep = "rep"
+
+  // https://northamerica-northeast1-aiplatform.googleapis.com
+  RegionFirst = "region-first"
+}
+
+// ================================================================ what Google says
+
+/*
+  Google's own word for what went wrong, the same in every API. `gcp.status(e)` gives
+  it. The failure's kind (NotFound, Invalid, ...) is usually enough.
+*/
+enum Status {
+  StatusCancelled = "CANCELLED"
+  StatusUnknown = "UNKNOWN"
+  StatusInvalidArgument = "INVALID_ARGUMENT"
+  StatusDeadlineExceeded = "DEADLINE_EXCEEDED"
+  StatusNotFound = "NOT_FOUND"
+  StatusAlreadyExists = "ALREADY_EXISTS"
+  StatusPermissionDenied = "PERMISSION_DENIED"
+  StatusResourceExhausted = "RESOURCE_EXHAUSTED"
+  StatusFailedPrecondition = "FAILED_PRECONDITION"
+  StatusAborted = "ABORTED"
+  StatusOutOfRange = "OUT_OF_RANGE"
+  StatusUnimplemented = "UNIMPLEMENTED"
+  StatusInternal = "INTERNAL"
+  StatusUnavailable = "UNAVAILABLE"
+  StatusDataLoss = "DATA_LOSS"
+  StatusUnauthenticated = "UNAUTHENTICATED"
+}

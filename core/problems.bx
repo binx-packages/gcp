@@ -1,0 +1,315 @@
+/*
+  problems: an answer that says it went wrong, as a failure that a program can match on.
+
+    kind                 Google's status, or HTTP's
+    Unauthorized         UNAUTHENTICATED, 401
+    Forbidden            PERMISSION_DENIED, 403
+    NotFound             NOT_FOUND, 404, 410
+    Conflict             ALREADY_EXISTS, ABORTED, FAILED_PRECONDITION, 409, 412
+    Invalid              INVALID_ARGUMENT, OUT_OF_RANGE, and the other 4xx
+    Unavailable          RESOURCE_EXHAUSTED, UNAVAILABLE, DEADLINE_EXCEEDED, INTERNAL,
+                         408, 429, 5xx
+    Failed               anything else
+
+  The fields of the failure:
+    status        404
+    code          Google's word, "NOT_FOUND", or OAuth's, "invalid_grant"
+    reason        more exactly, "SERVICE_DISABLED"
+    domain        who says so, "googleapis.com"
+    meta.<name>   what the reason is about: meta.service, meta.consumer
+    field.<name>  what's wrong with a field of the request
+    help          an address that explains it, or where to turn something on
+    request_id    for Google's support
+    retry_ms      how long to wait, when Google says
+*/
+
+import http
+import jsonvalue
+import retry
+import core.kinds.{Status}
+
+// The most of a text from outside that goes in a message or a field, and how many
+// fields one answer can fill.
+let LONGEST = 1_000
+let MOST_FIELDS = 50
+
+// ================================================================ an answer that isn't good
+
+// What an answer says about what went wrong.
+private type Said {
+  code: String = ""
+  message: String = ""
+  fields: Map[String, String] = {}
+}
+
+/*
+  The failure of an answer whose status isn't good. `what` begins the message:
+  "storage". Words in `secrets` never get into it.
+*/
+fn of(what: String, r: http.Response, secrets: List[String]) -> Error {
+  of_parts(what, r.code, r.body, r, secrets)
+}
+
+// The same for a body that isn't the response's: one that came piece by piece.
+fn of_parts(what: String, status: Int, body: String, r: http.Response, secrets: List[String]) -> Error {
+  let said = read(body)
+  var fields = said.fields
+  fields["status"] = "{status}"
+  if said.code != "" {
+    fields["code"] = said.code
+  }
+
+  let id = r.header_of("x-goog-request-id") ?? r.header_of("x-guploader-uploadid") ?? r.header_of("x-cloud-trace-context") ?? ""
+  if id != "" {
+    fields["request_id"] = id
+  }
+
+  // How long to wait: the header, or RetryInfo in the answer, which `read` found.
+  match retry.wait_of(r.header_of("retry-after") ?? "") {
+    some(ms) -> fields["retry_ms"] = "{ms}"
+    none -> {}
+  }
+
+  for name in fields.keys() {
+    fields[name] = cut(clean(fields[name] ?? "", secrets))
+  }
+  // Some older APIs say "too many" with a 403.
+  let reason = fields["reason"] ?? ""
+  let busy = status == 403 and (reason == "rateLimitExceeded" or reason == "userRateLimitExceeded")
+
+  let why = said.message == "" ? "status {status}" : cut(clean(said.message, secrets))
+  let word = said.code == "" ? "" : " [{cut(clean(said.code, secrets))}]"
+  make(busy ? "RESOURCE_EXHAUSTED" : said.code, status, "gcp: {what}: {why}{word}", fields)
+}
+
+// The failure of a request that got no answer, or one that can't be used: its kind stays.
+fn no_answer(what: String, e: Error, secrets: List[String]) -> Error {
+  var out = e
+  out.message = "gcp: {what} gave no answer to use: {cut(clean(e.message, secrets))}"
+  out
+}
+
+// The failure for a code and a status.
+fn make(code: String, status: Int, message: String, fields: Map[String, String]) -> Error {
+  // "try again later" belongs to what can work later.
+  var others = fields
+  let _ = others.remove("retry_ms")
+
+  match code {
+    "UNAUTHENTICATED" -> return Unauthorized(message, others)
+    "PERMISSION_DENIED" -> return Forbidden(message, others)
+    "NOT_FOUND" -> return NotFound(message, others)
+    "ALREADY_EXISTS", "ABORTED", "FAILED_PRECONDITION" -> return Conflict(message, others)
+    "INVALID_ARGUMENT", "OUT_OF_RANGE" -> return Invalid(message, others)
+    "UNIMPLEMENTED", "CANCELLED", "DATA_LOSS" -> return Failed(message, others)
+    "RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL" -> return Unavailable(message, fields)
+    _ -> {}
+  }
+  match status {
+    401 -> Unauthorized(message, others)
+    403 -> Forbidden(message, others)
+    404, 410 -> NotFound(message, others)
+    409, 412 -> Conflict(message, others)
+    408, 429 -> Unavailable(message, fields)
+    501 -> Failed(message, others)
+    _ -> {
+      if status >= 500 {
+        Unavailable(message, fields)
+      } else if status >= 400 {
+        Invalid(message, others)
+      } else {
+        Failed(message, others)
+      }
+    }
+  }
+}
+
+// ================================================================ reading what it says
+
+/*
+  Google's errors come in a few forms:
+
+    {"error": {"code": 404, "message": "...", "status": "NOT_FOUND", "details": [...]}}
+    {"error": {"code": 404, "message": "...", "errors": [{"reason": "notFound"}]}}
+    [{"error": {...}}]                         from the APIs that stream
+    {"error": "invalid_grant", "error_description": "..."}     from the token servers
+
+  And anything else: HTML from a proxy, or nothing.
+*/
+private fn read(body: String) -> Said {
+  let tree = jsonvalue.parse_with(body, jsonvalue.Options(max_depth: 50, max_size: 1_048_576)) catch _ {
+    return Said()
+  }
+  let top = tree.at(0) ?? tree
+  let e = match top.get("error") {
+    some(v) -> v
+    none -> return Said()
+  }
+
+  match e.as_string() {
+    some(code) -> return Said(code, text(top, "error_description"))
+    none -> {}
+  }
+  details(e, Said(text(e, "status"), text(e, "message")))
+}
+
+// The names of the numbers that the errors of operations have, from 1.
+let NAMES = [
+  "CANCELLED",
+  "UNKNOWN",
+  "INVALID_ARGUMENT",
+  "DEADLINE_EXCEEDED",
+  "NOT_FOUND",
+  "ALREADY_EXISTS",
+  "PERMISSION_DENIED",
+  "RESOURCE_EXHAUSTED",
+  "FAILED_PRECONDITION",
+  "ABORTED",
+  "OUT_OF_RANGE",
+  "UNIMPLEMENTED",
+  "INTERNAL",
+  "UNAVAILABLE",
+  "DATA_LOSS",
+  "UNAUTHENTICATED"
+]
+
+/*
+  The failure of work that Google did meanwhile. Most APIs have a number and a message;
+  Compute Engine a list, with codes of its own (RESOURCE_NOT_FOUND).
+*/
+fn of_operation(what: String, e: jsonvalue.Value, path: String) -> Error {
+  let one = (e.get("errors") ?? jsonvalue.empty_object()).at(0) ?? e
+  let number = (one.get("code") ?? jsonvalue.string("")).as_int() ?? 0
+  let code = number >= 1 and number <= NAMES.len() ? NAMES[number - 1] : text(one, "code")
+  let said = details(one, Said(code, text(one, "message")))
+
+  var fields: Map[String, String] = {}
+  for name in said.fields.keys() {
+    fields[name] = cut(said.fields[name] ?? "")
+  }
+  fields["code"] = cut(code)
+  fields["operation"] = path
+  make(code, 0, "gcp: {what}: the work failed: {cut(said.message)} [{cut(code)}]", fields)
+}
+
+private fn details(e: jsonvalue.Value, first: Said) -> Said {
+  var said = first
+
+  // The older form: a reason in each of `errors`. The first is the one that counts.
+  match (e.get("errors") ?? jsonvalue.empty_object()).at(0) {
+    some(one) -> {
+      said = with(said, "reason", text(one, "reason"))
+      said = with(said, "domain", text(one, "domain"))
+      said = with(said, "location", text(one, "location"))
+    }
+    none -> {}
+  }
+
+  for d in (e.get("details") ?? jsonvalue.empty_object()).items() {
+    let kind = text(d, "@type")
+    if kind.ends_with("ErrorInfo") {
+      said = with(said, "reason", text(d, "reason"))
+      said = with(said, "domain", text(d, "domain"))
+      let about = d.get("metadata") ?? jsonvalue.empty_object()
+      for name in about.keys() {
+        said = with(said, "meta.{name}", text(about, name))
+      }
+    } else if kind.ends_with("BadRequest") {
+      for v in (d.get("fieldViolations") ?? jsonvalue.empty_object()).items() {
+        said = with(said, "field.{text(v, "field")}", text(v, "description"))
+      }
+    } else if kind.ends_with("RetryInfo") {
+      match milliseconds(text(d, "retryDelay")) {
+        some(ms) -> said = with(said, "retry_ms", "{ms}")
+        none -> {}
+      }
+    } else if kind.ends_with("Help") {
+      match (d.get("links") ?? jsonvalue.empty_object()).at(0) {
+        some(link) -> said = with(said, "help", text(link, "url"))
+        none -> {}
+      }
+    } else if kind.ends_with("QuotaFailure") or kind.ends_with("PreconditionFailure") {
+      match (d.get("violations") ?? jsonvalue.empty_object()).at(0) {
+        some(v) -> said = with(said, "violation", text(v, "description"))
+        none -> {}
+      }
+    } else if kind.ends_with("RequestInfo") {
+      said = with(said, "request_id", text(d, "requestId"))
+    } else if kind.ends_with("LocalizedMessage") {
+      said = with(said, "localized", text(d, "message"))
+    }
+  }
+  said
+}
+
+private fn with(said: Said, name: String, value: String) -> Said {
+  if value == "" or said.fields.len() >= MOST_FIELDS {
+    return said
+  }
+  var out = said
+  out.fields[cut(name)] = value
+  out
+}
+
+fn text(tree: jsonvalue.Value, name: String) -> String {
+  (tree.get(name) ?? jsonvalue.string("")).as_string() ?? ""
+}
+
+// A length of time as Google writes it, "3.5s", in milliseconds. At most a year.
+fn milliseconds(duration: String) -> Int? {
+  if not duration.ends_with("s") {
+    return none
+  }
+  let seconds = match duration.slice(0, duration.len() - 1).to_float() {
+    some(s) -> s
+    none -> return none
+  }
+  if seconds >= 0.0 and seconds < 31_536_000.0 {
+    return (seconds * 1000.0).to_int()
+  }
+  none
+}
+
+// ================================================================ texts for messages
+
+// `text` without these secrets: an answer can repeat what it was sent, and messages go
+// to logs. One of three letters isn't a secret, and would make holes in every word.
+fn clean(text: String, secrets: List[String]) -> String {
+  var out = text
+  for s in secrets {
+    if s.len() > 3 {
+      out = out.replace(s, "[hidden]")
+    }
+  }
+  out
+}
+
+// A text from outside on one line, and not longer than LONGEST.
+fn cut(text: String) -> String {
+  let line = text.replace("\r", " ").replace("\n", " ")
+  if line.len() <= LONGEST {
+    return line
+  }
+  var end = LONGEST
+  while line.byte(end) >= 128 and line.byte(end) < 192 {
+    end -= 1
+  }
+  "{line.slice(0, end)}..."
+}
+
+// ================================================================ asking a failure
+
+// Google's own word for a failure, `none` when it didn't come from Google.
+fn status(e: Error) -> Status? {
+  let known: Status? = Status.from(e.fields["code"] ?? "") catch _ { none }
+  known
+}
+
+/*
+  Whether somebody has to sign in again: the refresh token was taken back, or has
+  expired. For gcloud's own credentials: `gcloud auth application-default login`.
+*/
+fn needs_login(e: Error) -> Bool {
+  let code = e.fields["code"] ?? ""
+  code == "invalid_grant" or code == "invalid_rapt" or (e.fields["login"] ?? "") == "yes"
+}

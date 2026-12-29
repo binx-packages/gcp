@@ -1,0 +1,319 @@
+/*
+  session: credentials with their fresh tokens, for all the services of a program. Make
+  one when the program starts: every process can use it, and they share its tokens.
+*/
+
+import calls.service.{How, Service}
+import core.addresses
+import core.kinds.{Api, Kind, Scope}
+import core.settings.{Settings}
+import credentials.{acting, downscoped, finding, metadata, reading}
+import env
+import os
+import retry
+import shared
+import tokens.keeper
+import tokens.source.{Signed, Source, Want}
+import tokens.token.{Token}
+
+// Who hears about each call (see `traced`).
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+type Session {
+  settings: Settings
+  kind: Kind
+
+  // Where Google's services are: "googleapis.com".
+  universe: String
+
+  // The project that pays, "" for the credentials' own.
+  quota_project: String
+
+  // What the credentials' file says about the project.
+  private file_project: String
+  private source: Source
+  private keeper: keeper.Keeper
+  private how: How
+  private want: Want
+
+  // The project, once it's been asked for.
+  private known: shared.Table[String, String]
+  private policy: retry.Policy? = none
+  private tracer: Tracer? = none
+
+  // ================================================================ tokens
+
+  // An access token that's good now.
+  fn token(self) -> Token! {
+    self.keeper.token(self.want)
+  }
+
+  /*
+    An ID token: a proof of who calls, for a service of yours on Cloud Run or behind
+    IAP. `audience` is its address, "https://orders-abc123-nn.a.run.app".
+  */
+  fn id_token(self, audience: String) -> Token! {
+    if audience == "" {
+      return Invalid("gcp: an ID token is for an address: https://orders-abc123-nn.a.run.app")
+    }
+    self.keeper.token(Want(audience: audience, settings: self.settings))
+  }
+
+  /*
+    The headers that open Google's doors, for a client of another kind (gRPC, a
+    websocket): authorization, and the project that pays. Ask for each request: the
+    token changes.
+  */
+  fn headers(self) -> Map[String, String]! {
+    headers_of(self, self.how, "")
+  }
+
+  // The same with another token than the one in these headers, which Google refused
+  // (401, UNAUTHENTICATED).
+  fn headers_after(self, refused: Map[String, String]) -> Map[String, String]! {
+    let old = refused["authorization"] ?? ""
+    headers_of(self, self.how, old.slice((old.find(" ") ?? -1) + 1, old.len()))
+  }
+
+  // ================================================================ who and where
+
+  // The project: of the settings, the environment, the credentials, gcloud, or the
+  // machine of Google's that this runs on.
+  fn project(self) -> String! {
+    let said = finding.project_said(self.settings)
+    if said != "" {
+      return said
+    }
+    if self.file_project != "" {
+      return self.file_project
+    }
+    match self.known.get("project") {
+      some(p) -> return p
+      none -> {}
+    }
+
+    let found = self.kind == kinds.MetadataServer ? metadata.project(self.settings) : finding.project_of_gcloud(self.settings)
+    if found == "" {
+      return Invalid("gcp: which project? Set GOOGLE_CLOUD_PROJECT, or gcp.Settings(project: \"montreal-shop\")")
+    }
+    self.known.put("project", found)
+    found
+  }
+
+  // The service account's email address.
+  fn email(self) -> String! {
+    match self.known.get("email") {
+      some(e) -> return e
+      none -> {}
+    }
+    let found = self.source.email(self.settings)
+    self.known.put("email", found)
+    found
+  }
+
+  // Signs `data` as the service account: for addresses that open a file for a while,
+  // and JWTs of your own.
+  fn sign(self, data: Bytes) -> Signed! {
+    self.source.sign(data, self.settings)
+  }
+
+  // ================================================================ other rights
+
+  /*
+    The same as another service account, which these credentials may act as (the role
+    "Service Account Token Creator"):
+
+      let reports = session.acting_as("reports@montreal-shop.iam.gserviceaccount.com")
+  */
+  fn acting_as(self, email: String) -> Session! {
+    self.acting_through([], email)
+  }
+
+  // The same through accounts in between: each may act as the next one.
+  fn acting_through(self, through: List[String], email: String) -> Session! {
+    let a = acting.Acting(
+      keeper.Kept(self.source, self.keeper, mine: false),
+      email,
+      through,
+      self.settings.subject,
+      "https://iamcredentials.{self.universe}",
+      quota_project: self.quota_project
+    )
+    acting.check(a)
+    self.with_source(a, kinds.ImpersonatedServiceAccount)
+  }
+
+  /*
+    A token that may do less, to give to somebody else:
+
+      session.downscoped([gcp.Allowed("menus", ["roles/storage.objectViewer"])]).token()
+  */
+  fn downscoped(self, rules: List[downscoped.Allowed]) -> Session! {
+    let options = downscoped.options(rules)
+    let base = keeper.Kept(self.source, self.keeper, mine: false)
+    let source = downscoped.Downscoped(base, options, "https://sts.{self.universe}/v1/token")
+    self.with_source(source, self.kind)
+  }
+
+  private fn with_source(self, source: Source, kind: Kind) -> Session {
+    var s = self
+    s.source = source
+    s.kind = kind
+    s.how = service.ByToken
+    s.keeper = keeper.start(source, self.settings)
+    s.known = shared.table()
+    s
+  }
+
+  // The same with tokens for other scopes.
+  fn with_scopes(self, scopes: List[Scope]) -> Session {
+    var s = self
+    s.settings.scopes = scopes
+    s.want = wanted(s.settings)
+    s
+  }
+
+  // The same with another project that pays.
+  fn with_quota_project(self, project: String) -> Session {
+    var s = self
+    s.quota_project = project
+    s
+  }
+
+  // The same with your own way of trying again: with a budget or a breaker, say, of the
+  // package retry.
+  fn with_retries(self, policy: retry.Policy) -> Session {
+    var s = self
+    s.policy = policy
+    s
+  }
+
+  /*
+    The same, with each call reported: `start` gets names and values, as OpenTelemetry
+    calls them, and gives back a text of yours; `end` gets that text and what happened.
+  */
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Session {
+    var s = self
+    s.tracer = Tracer(start, end)
+    s
+  }
+
+  // ================================================================ services
+
+  /*
+    One of Google's services:
+
+      let secrets = session.service(gcp.SecretManager)
+      let answer: Secret = secrets.get('/v1/projects/montreal-shop/secrets/db')
+
+    When the variable of its emulator is set (STORAGE_EMULATOR_HOST...), calls go there,
+    without credentials.
+  */
+  fn service(self, api: Api) -> Service! {
+    let name = api.name()
+    if not addresses.is_region(name) {
+      return Invalid("gcp: a service is the first part of its address, like videointelligence")
+    }
+    let mtls = self.settings.certificate == "" ? "" : ".mtls"
+    let s = Service(self, name, "https://{name}{mtls}.{self.universe}", self.how)
+
+    let variable = api.emulator_variable()
+    let emulator = variable == "" ? "" : (env.get(variable) ?? "").trim()
+    emulator == "" ? s : s.emulator(emulator)?
+  }
+
+  // A service of your own on Cloud Run that isn't open to everybody.
+  fn cloud_run(self, address: String) -> Service! {
+    self.own_service(address, addresses.origin_of(address))
+  }
+
+  // The same for another audience: the client's id for IAP, a function's whole address.
+  fn own_service(self, address: String, audience: String) -> Service! {
+    Service(self, "own", "", service.ByIdentity(audience)).with_address(address)
+  }
+
+  // Ends the process that keeps the tokens. A program that uses its session until it
+  // ends doesn't need it.
+  fn close(self) {
+    self.keeper.close()
+    self.source.close()
+  }
+}
+
+// ================================================================ for the calls
+
+// The headers of a call that says who makes it in this way. `refused` is a token that
+// didn't work, "" for none.
+fn headers_of(s: Session, how: How, refused: String) -> Map[String, String]! {
+  var out: Map[String, String] = {"x-goog-api-client": "gl-binx/{os.binx_version()} gax/0.1"}
+  if s.quota_project != "" {
+    out["x-goog-user-project"] = s.quota_project
+  }
+  match how {
+    ByToken -> out["authorization"] = authorization(s, s.want, refused)?
+    ByIdentity(audience) -> out["authorization"] = authorization(s, Want(audience: audience, settings: s.settings), refused)?
+    ByKey(key) -> out["x-goog-api-key"] = key.text
+    ByNobody -> {}
+  }
+  out
+}
+
+private fn authorization(s: Session, want: Want, refused: String) -> String! {
+  let t = refused == "" ? s.keeper.token(want)? : s.keeper.instead_of(want, refused)?
+  "{t.scheme} {t.text}"
+}
+
+// The session's way of trying again: yours, or the one of the settings.
+fn policy_of(s: Session) -> retry.Policy {
+  let c = s.settings
+  s.policy ?? retry.exponential(c.first_pause_ms).longest(c.longest_pause_ms).tries(c.tries).within(c.all_tries_ms).patience(c.patience_ms)
+}
+
+// Tells the tracer that a call begins. "" when nobody listens.
+fn trace_start(s: Session, names: List[String]) -> String {
+  match s.tracer {
+    some(t) -> t.start(names)
+    none -> ""
+  }
+}
+
+fn trace_end(s: Session, token: String, names: List[String]) {
+  match s.tracer {
+    some(t) -> t.end(token, names)
+    none -> {}
+  }
+}
+
+// ================================================================ making one
+
+private fn wanted(settings: Settings) -> Want {
+  Want(kinds.scopes_text(settings.scopes), settings: settings)
+}
+
+fn from_found(f: reading.Found, settings: Settings) -> Session {
+  let said = finding.quota_project_said(settings)
+  make(f.source, f.kind, f.universe, f.project, said == "" ? f.quota_project : said, settings)
+}
+
+fn from_source(source: Source, kind: Kind, settings: Settings) -> Session! {
+  let said = reading.wanted_universe(settings)
+  let universe = said == "" ? addresses.GOOGLE : said
+  if not addresses.is_domain(universe) {
+    return Invalid("gcp: a universe is a name like googleapis.com")
+  }
+  make(source, kind, universe, "", finding.quota_project_said(settings), settings)
+}
+
+// The same session, which says who calls in another way.
+fn with_how(s: Session, how: How) -> Session {
+  var out = s
+  out.how = how
+  out
+}
+
+private fn make(source: Source, kind: Kind, universe: String, project: String, quota: String, settings: Settings) -> Session {
+  Session(settings, kind, universe, quota, project, source, keeper.start(source, settings), service.ByToken, wanted(settings), shared.table())
+}

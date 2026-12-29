@@ -1,0 +1,149 @@
+/*
+  gcp: what every program that uses Google Cloud needs. It finds the credentials as
+  Google's own libraries do, keeps their tokens fresh, and calls Google's services, with
+  what can go wrong already thought of.
+
+    import gcp
+
+    type Secrets {
+      totalSize: Int = 0
+    }
+
+    fn main() -> ! {
+      let session = gcp.session()
+      let secrets = session.service(gcp.SecretManager)
+      let project = session.project()
+      let all: Secrets = secrets.get(gcp.path('/v1/projects/{project}/secrets', {"project": project})?)
+      print("{project} has {all.totalSize} secrets")
+    }
+
+  The rest is in folders: core/ (names, settings, failures, addresses), credentials/ and
+  federation/ (every kind of credentials), tokens/ (keeping them), calls/ (requests,
+  lists, long work, uploads and downloads).
+*/
+
+import core.files
+import credentials.{finding, metadata, reading, simple}
+
+export calls.download.{Download, Downloaded}
+export calls.operations.{Operation, Progress}
+export calls.pages.{Pages}
+export calls.request.{Request, is_unchanged}
+export calls.service.{Service}
+export calls.session.{Session}
+export calls.upload.{Upload}
+export core.addresses.{path}
+export core.kinds.{Api, Kind, Method, RegionalAddress, Scope, Status}
+export core.problems.{needs_login, status}
+export core.settings.{Settings, Trust}
+export credentials.downscoped.{Allowed}
+export credentials.signing_in.{ClientFile, client_file, client_json}
+export federation.external.{External, From, SubjectType}
+export tokens.checking.{guard, iap_guard}
+export tokens.source.{Signed, Source, Want}
+export tokens.token.{Token}
+
+// ================================================================ sessions
+
+/*
+  A session with the credentials that this computer or server has, found where Google's
+  own libraries look: the file of GOOGLE_APPLICATION_CREDENTIALS, the one of `gcloud auth
+  application-default login`, the metadata server of Google's machines. Unauthorized when
+  there are none.
+*/
+fn session() -> session.Session! {
+  session_with(settings.Settings())
+}
+
+fn session_with(s: settings.Settings) -> session.Session! {
+  session.from_found(finding.find(s)?, s)
+}
+
+/*
+  A session with the credentials in a file. Say which kind you expect: whoever gives you
+  the file chooses its kind, and with some, what your program reads or runs (see `Trust`).
+
+    gcp.session_from("shop.json", gcp.ServiceAccount, gcp.Settings())
+*/
+fn session_from(file: String, kind: kinds.Kind, s: settings.Settings) -> session.Session! {
+  session_from_json(files.read_limited(file, "the credentials file", s.max_token_answer)?, kind, s)
+}
+
+// The same with the text of the file, from a secret manager or a variable.
+fn session_from_json(text: String, kind: kinds.Kind, s: settings.Settings) -> session.Session! {
+  session.from_found(reading.read(text, kind, s)?, s)
+}
+
+// The account of the machine of Google's that this runs on: "default", or the email of
+// another account of the machine.
+fn session_on_google(account: String, s: settings.Settings) -> session.Session! {
+  session.from_found(finding.on_machine(account, s)?, s)
+}
+
+// A session with an API key, for the services that take one (Translate, Vision...).
+fn session_with_key(key: String, s: settings.Settings) -> session.Session! {
+  if key == "" {
+    return Invalid("gcp: the API key is empty")
+  }
+  let made = session.from_source(simple.Nobody(), kinds.ApiKey, s)
+  session.with_how(made, service.ByKey(service.Key(key)))
+}
+
+// A session with a token that you already have. When it ends, so does the session.
+fn session_with_token(text: String, s: settings.Settings) -> session.Session! {
+  session.from_source(simple.Given(token.Token(text)), kinds.GivenToken, s)
+}
+
+// A session without credentials, for emulators and for what everybody may read.
+fn session_without_credentials(s: settings.Settings) -> session.Session! {
+  let made = session.from_source(simple.Nobody(), kinds.Anonymous, s)
+  session.with_how(made, service.ByNobody)
+}
+
+// A session with tokens from a function of yours, which gets the scopes with a space
+// between. It's called when a new one is needed, never twice at once.
+fn session_from_function(make: fn(String) -> token.Token!, s: settings.Settings) -> session.Session! {
+  session.from_source(simple.FromFunction(make), kinds.OwnSource, s)
+}
+
+// A session with credentials of your own kind (tokens/source.bx).
+fn session_from_source(own: source.Source, s: settings.Settings) -> session.Session! {
+  session.from_source(own, kinds.OwnSource, s)
+}
+
+/*
+  Workload identity federation without a file: Google exchanges a token of another
+  system. `audience` is the provider that was made for it in Google Cloud.
+
+    let audience = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/shop/providers/github"
+    gcp.session_from_elsewhere(audience, gcp.JwtToken, gcp.FromFunction(github_token), gcp.Settings())
+
+  From Amazon, with the package aws:
+
+    gcp.session_from_elsewhere(audience, gcp.AmazonRequest, gcp.FromAmazon(aws.session()?), gcp.Settings())
+*/
+fn session_from_elsewhere(audience: String, kind: external.SubjectType, from: external.From, s: settings.Settings) -> session.Session! {
+  if audience == "" {
+    return Invalid("gcp: the audience is the provider's full name, //iam.googleapis.com/projects/...")
+  }
+  let wanted = reading.wanted_universe(s)
+  let address = external.exchange_address(wanted == "" ? addresses.GOOGLE : wanted)
+  session.from_source(external.External(audience, kind.text(), from, address), kinds.ExternalAccount, s)
+}
+
+// ================================================================ Google's machines
+
+// Whether the program runs on one of Google's machines (Compute Engine, Kubernetes,
+// Cloud Run...). It asks once, for at most the settings' `metadata_timeout_ms` twice.
+fn on_google() -> Bool {
+  metadata.is_here(settings.Settings())
+}
+
+// What the machine knows about itself: `gcp.machine("instance/zone")`. NotFound for what
+// it doesn't have.
+fn machine(what: String) -> String! {
+  if what.contains("..") or addresses.has_blank(what) {
+    return Invalid("gcp: what the machine knows has a name like instance/zone")
+  }
+  metadata.ask(what, settings.Settings())
+}

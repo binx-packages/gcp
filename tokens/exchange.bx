@@ -1,0 +1,65 @@
+/*
+  exchange: requests to the servers that give tokens. Nothing here follows a redirect,
+  which would carry a secret to another address. What can work later is tried again.
+*/
+
+import core.problems
+import core.settings.{Settings}
+import http
+import os
+import retry
+
+let AGENT = "gcp-binx/0.1"
+
+// A request to a token server, not sent yet.
+fn client(settings: Settings) -> http.Pending {
+  let ask = (
+    http
+    .timeout(settings.token_timeout_ms)
+    .connect_timeout(settings.connect_timeout_ms)
+    .max_size(settings.max_token_answer)
+    .without_redirecting()
+    .with_headers({"User-Agent": "{AGENT} binx/{os.binx_version()}"})
+  )
+  settings.ca_file == "" ? ask : ask.with_ca(settings.ca_file)
+}
+
+/*
+  One question to a token server. `who` begins the messages, and nothing in `secrets`
+  gets into them.
+*/
+type Question {
+  who: String
+  address: String
+  ask: http.Pending
+  method: String = "POST"
+  #[Sensitive]
+  secrets: List[String] = []
+
+  // The answer's body, or the failure of its status.
+  fn send(self, settings: Settings) -> String! {
+    self.answer(settings).body
+  }
+
+  fn answer(self, settings: Settings) -> http.Response! {
+    let policy = (
+      retry
+      .exponential(settings.first_pause_ms)
+      .longest(settings.longest_pause_ms)
+      .tries(settings.tries)
+      .within(settings.token_limit_ms)
+    )
+    policy.run(fn() => self.once())
+  }
+
+  // Without another try.
+  fn once(self) -> http.Response! {
+    let r = self.ask.send(self.method, self.address) catch e {
+      return problems.no_answer(self.who, e, self.secrets)
+    }
+    if r.code != 200 {
+      return problems.of(self.who, r, self.secrets)
+    }
+    r
+  }
+}
