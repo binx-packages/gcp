@@ -1,0 +1,160 @@
+/*
+  Regional access boundaries: what Google says once goes with each call after, and
+  nothing waits for it.
+*/
+
+import core.settings.{Settings}
+import env
+import federation.external
+import gcp
+import http
+import pretend
+import time
+import tokens.locations
+import tokens.token.{Token}
+
+let ACCOUNT = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/orders@montreal-shop.iam.gserviceaccount.com/allowedLocations"
+let STORAGE = "https://storage.googleapis.com"
+
+fn on() -> Settings {
+  var s = pretend.quick()
+  s.allowed_locations = true
+  s.self_signed = true
+  s
+}
+
+fn session(s: Settings) -> gcp.Session! {
+  gcp.session_from_json(http.json(pretend.key_json(pretend.new_key()?)).body, gcp.ServiceAccount, s)
+}
+
+fn regions(body: String) -> http.Response {
+  http.text('{"locations": ["northamerica-northeast1"], "encodedLocations": "' + body + '"}')
+}
+
+// What a call sends about regions, once the question about them was answered.
+fn after(s: gcp.Session, address: String) -> String! {
+  for _ in 0..500 {
+    let h = s.headers_for(address)?["x-allowed-locations"] ?? ""
+    if h != "" {
+      return h
+    }
+    time.sleep(2)
+  }
+  "nothing"
+}
+
+fn questions() -> List[String] {
+  var out: List[String] = []
+  for one in http.sent() {
+    if one.url.ends_with("/allowedLocations") {
+      out.push(one.url)
+    }
+  }
+  out
+}
+
+fn test_google_hears_the_regions() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => s.url.ends_with("allowedLocations") ? regions("0xA30") : http.text(s.headers["x-allowed-locations"] ?? "none"))
+  let s = session(on())
+
+  // The first call doesn't wait.
+  assert_eq(s.headers()?.has("x-allowed-locations"), false)
+  assert_eq(after(s, STORAGE)?, "0xA30")
+  assert_eq(questions(), [ACCOUNT])
+  assert_eq(s.service(gcp.Storage)?.request(gcp.Get, "/b").send()?.body, "0xA30")
+
+  // Not where there's one region, where tokens are given, and outside of Google.
+  for other in ["https://storage.northamerica-northeast1.rep.googleapis.com", "https://sts.googleapis.com", "https://tokens.example.qc.ca", "http://127.0.0.1:8085"] {
+    assert_eq(s.headers_for(other)?.has("x-allowed-locations"), false)
+  }
+
+  // An account that is acted as has regions of its own.
+  let other = s.acting_as("reports@montreal-shop.iam.gserviceaccount.com")
+  http.fake_with(fn(q) => q.url.ends_with("allowedLocations") ? regions("0x1") : http.text('{"accessToken": "t2", "expireTime": "2099-01-01T00:00:00Z"}'))
+  let third = s.acting_as("reports@montreal-shop.iam.gserviceaccount.com")
+  assert_eq(after(third, STORAGE)?, "0x1")
+  pretend.assert_has(questions()[0], "/serviceAccounts/reports@montreal-shop.iam.gserviceaccount.com/allowedLocations")
+  other.close()
+}
+
+fn is_on(l: locations.Locations?) -> Bool {
+  match l {
+    some(_) -> true
+    none -> false
+  }
+}
+
+fn test_only_when_its_wanted() -> ! {
+  let _ = pretend.clean()
+  let quiet = Settings()
+  let source = external.External("a", "b", external.FromFunction(fn() => "x"), "c")
+  assert_eq(is_on(locations.of(source, "googleapis.com", quiet)), false)
+  assert_eq(is_on(locations.of(source, "example-cloud.goog", on())), false)
+  assert_eq(is_on(locations.of(source, "googleapis.com", on())), true)
+  for word in ["1", "TRUE"] {
+    env.set("GOOGLE_AUTH_TRUST_BOUNDARY_ENABLED", word)
+    assert_eq(is_on(locations.of(source, "googleapis.com", quiet)), true)
+  }
+}
+
+// Calls go on, and Google isn't asked with each of them.
+fn test_no_answer_is_no_trouble() -> ! {
+  let _ = pretend.clean()
+  for answer in [http.text("no").status(403), http.text("hm"), http.text("\{}"), regions("a b"), regions("x".repeat(9_000))] {
+    http.fake_with(fn(_s) => answer)
+    let l = locations.of(session(on())?.source, "googleapis.com", on()) ?? panic("it's on")
+    locations.ask(l, Token("t1"))
+    assert_eq(l.header(STORAGE, Token("t1")), "")
+    assert_eq(l.header(STORAGE, Token("t1")), "")
+    assert_eq(questions(), [ACCOUNT])
+
+    // A quarter of an hour at most, and then twice as long, up to 6 hours.
+    let left = l.ask_at.get() - time.now().unix()
+    assert_eq(left >= 448 and left <= 900, true)
+    assert_eq(l.rest.get(), 1_800)
+    let _ = l.rest.set(20_000)
+    locations.ask(l, Token("t1"))
+    assert_eq(l.rest.get(), 21_600)
+  }
+}
+
+fn test_old_regions_arent_sent() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(_s) => regions("0xA30"))
+  let l = locations.of(session(on())?.source, "googleapis.com", on()) ?? panic("it's on")
+  locations.ask(l, Token("t1"))
+  assert_eq(l.header(STORAGE, Token("t1")), "0xA30")
+  let _ = l.good_until.set(time.now().unix())
+  assert_eq(l.header(STORAGE, Token("t1")), "")
+}
+
+fn test_the_pools_of_federation() -> ! {
+  let _ = pretend.clean()
+  let github = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/shop/providers/github"
+  let source = external.External(github, "b", external.FromFunction(fn() => "x"), "c")
+  assert_eq(source.locations(Settings())?, "projects/123/locations/global/workloadIdentityPools/shop")
+  assert_eq(locations.of_pool("//iam.googleapis.com/locations/global/workforcePools/shop/providers/okta")?, "locations/global/workforcePools/shop")
+  for bad in ["", "//iam.googleapis.com/providers/", "//iam.example.com/locations/global/workforcePools/shop/providers/okta", "//iam.googleapis.com/projects/1/providers/x", "//iam.googleapis.com/locations/global/workforcePools/shop"] {
+    pretend.assert_has(pretend.failure(locations.of_pool(bad)), "isn't a pool of Google's")
+  }
+
+  // A name that would lead somewhere else is never asked about.
+  http.fake_with(fn(_s) => regions("0x1"))
+  for bad in ["a/../b", "a?b", "a#b", "a b"] {
+    let odd = external.External("//iam.googleapis.com/locations/global/workforcePools/{bad}/providers/okta", "b", external.FromFunction(fn() => "x"), "c")
+    let l = locations.of(odd, "googleapis.com", on()) ?? panic("it's on")
+    locations.ask(l, Token("t1"))
+    assert_eq(l.header(STORAGE, Token("t1")), "")
+  }
+  assert_eq(http.sent().len(), 0)
+}
+
+fn test_a_companys_person_has_a_pool() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(fn(s) => s.url.ends_with("allowedLocations") ? regions("0x7") : pretend.token_answer("t1", 3600))
+  let file = '{"type": "external_account_authorized_user", "audience": "//iam.googleapis.com/locations/global/workforcePools/shop/providers/okta", "client_id": "c", "client_secret": "secret-1", "refresh_token": "refresh-1", "token_url": "https://sts.googleapis.com/v1/oauthtoken"}'
+  let s = gcp.session_from_json(file, gcp.ExternalAccountUser, on())
+  assert_eq(after(s, STORAGE)?, "0x7")
+  assert_eq(questions(), ["https://iamcredentials.googleapis.com/v1/locations/global/workforcePools/shop/allowedLocations"])
+}

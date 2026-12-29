@@ -61,6 +61,12 @@ interface Source {
     return Invalid("gcp: these credentials can't sign: use a service account, or act as one with acting_as(email)")
   }
 
+  // Where IAM says in which regions these credentials may be used (tokens/locations.bx).
+  fn locations(self, settings: Settings) -> String! {
+    let email = self.email(settings)
+    "projects/-/serviceAccounts/{email}"
+  }
+
   // The session that uses it was closed: for a source with a process of its own.
   fn close(self) {
   }

@@ -185,13 +185,13 @@ type Request {
 
   // One try, or two when the token had been taken back.
   private fn once(self) -> http.Response! {
-    let first = session.headers_of(self.service.session, self.service.how, "")
+    let first = session.headers_of(self.service.session, self.service.how, self.service.address, "")
     let r = self.exchange(first)
     if r.code != 401 or not first.has("authorization") {
       return self.checked(r)
     }
     let old = first["authorization"] ?? ""
-    let second = session.headers_of(self.service.session, self.service.how, old.slice((old.find(" ") ?? 0) + 1, old.len()))
+    let second = session.headers_of(self.service.session, self.service.how, self.service.address, old.slice((old.find(" ") ?? 0) + 1, old.len()))
     self.checked(self.exchange(second)?)
   }
 

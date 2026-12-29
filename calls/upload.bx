@@ -331,7 +331,7 @@ type Upload {
     // The address opens the door by itself. The token goes with it only to the server
     // that it was going to anyway.
     if addresses.origin_of(place) == addresses.origin_of(s.address) {
-      ask = ask.with_headers(session.headers_of(s.session, s.how, "")?)
+      ask = ask.with_headers(session.headers_of(s.session, s.how, s.address, "")?)
     }
     ask.send(method, place) catch e {
       return problems.no_answer(s.name, e, [place])

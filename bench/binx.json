@@ -1,0 +1,22 @@
+{
+  "name": "gcp_bench",
+  "dependencies": {
+    "gcp": ".."
+  },
+  "permissions": {
+    "gcp": [
+      "network",
+      "files",
+      "environment",
+      "programs"
+    ],
+    "aws": [
+      "network",
+      "files",
+      "environment"
+    ],
+    "jwks": [
+      "network"
+    ]
+  }
+}

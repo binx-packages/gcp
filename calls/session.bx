@@ -13,6 +13,7 @@ import os
 import retry
 import shared
 import tokens.keeper
+import tokens.locations
 import tokens.source.{Signed, Source, Want}
 import tokens.token.{Token}
 
@@ -41,6 +42,9 @@ type Session {
 
   // The project, once it's been asked for.
   private known: shared.Table[String, String]
+
+  // The regions to tell Google, when that's wanted.
+  private locations: locations.Locations?
   private policy: retry.Policy? = none
   private tracer: Tracer? = none
 
@@ -68,14 +72,20 @@ type Session {
     token changes.
   */
   fn headers(self) -> Map[String, String]! {
-    headers_of(self, self.how, "")
+    self.headers_for("https://{addresses.GOOGLE}")
+  }
+
+  // The same for calls to this address. It matters with `allowed_locations`: Google's
+  // servers of one region don't want to hear about regions.
+  fn headers_for(self, address: String) -> Map[String, String]! {
+    headers_of(self, self.how, address, "")
   }
 
   // The same with another token than the one in these headers, which Google refused
   // (401, UNAUTHENTICATED).
   fn headers_after(self, refused: Map[String, String]) -> Map[String, String]! {
     let old = refused["authorization"] ?? ""
-    headers_of(self, self.how, old.slice((old.find(" ") ?? -1) + 1, old.len()))
+    headers_of(self, self.how, "https://{addresses.GOOGLE}", old.slice((old.find(" ") ?? -1) + 1, old.len()))
   }
 
   // ================================================================ who and where
@@ -165,6 +175,7 @@ type Session {
     s.how = service.ByToken
     s.keeper = keeper.start(source, self.settings)
     s.known = shared.table()
+    s.locations = locations.of(source, self.universe, self.settings)
     s
   }
 
@@ -247,23 +258,37 @@ type Session {
 
 // The headers of a call that says who makes it in this way. `refused` is a token that
 // didn't work, "" for none.
-fn headers_of(s: Session, how: How, refused: String) -> Map[String, String]! {
+fn headers_of(s: Session, how: How, address: String, refused: String) -> Map[String, String]! {
   var out: Map[String, String] = {"x-goog-api-client": "gl-binx/{os.binx_version()} gax/0.1"}
   if s.quota_project != "" {
     out["x-goog-user-project"] = s.quota_project
   }
   match how {
-    ByToken -> out["authorization"] = authorization(s, s.want, refused)?
-    ByIdentity(audience) -> out["authorization"] = authorization(s, Want(audience: audience, settings: s.settings), refused)?
+    ByToken -> {
+      let t = token_of(s, s.want, refused)
+      out["authorization"] = "{t.scheme} {t.text}"
+      match s.locations {
+        some(l) -> {
+          let regions = l.header(address, t)
+          if regions != "" {
+            out["x-allowed-locations"] = regions
+          }
+        }
+        none -> {}
+      }
+    }
+    ByIdentity(audience) -> {
+      let t = token_of(s, Want(audience: audience, settings: s.settings), refused)
+      out["authorization"] = "{t.scheme} {t.text}"
+    }
     ByKey(key) -> out["x-goog-api-key"] = key.text
     ByNobody -> {}
   }
   out
 }
 
-private fn authorization(s: Session, want: Want, refused: String) -> String! {
-  let t = refused == "" ? s.keeper.token(want)? : s.keeper.instead_of(want, refused)?
-  "{t.scheme} {t.text}"
+private fn token_of(s: Session, want: Want, refused: String) -> Token! {
+  refused == "" ? s.keeper.token(want)? : s.keeper.instead_of(want, refused)?
 }
 
 // The session's way of trying again: yours, or the one of the settings.
@@ -315,5 +340,5 @@ fn with_how(s: Session, how: How) -> Session {
 }
 
 private fn make(source: Source, kind: Kind, universe: String, project: String, quota: String, settings: Settings) -> Session {
-  Session(settings, kind, universe, quota, project, source, keeper.start(source, settings), service.ByToken, wanted(settings), shared.table())
+  Session(settings, kind, universe, quota, project, source, keeper.start(source, settings), service.ByToken, wanted(settings), shared.table(), locations.of(source, universe, settings))
 }

@@ -1,0 +1,132 @@
+/*
+  locations: regional access boundaries. An organization can say in which regions an
+  account's credentials may be used. Google tells the client where that is, and wants to
+  hear it back with each call (the header x-allowed-locations), so that it can refuse a
+  stolen token early.
+
+  It's off unless `Settings(allowed_locations: true)` or the variable of Google's own
+  libraries says so, as in those: Google hasn't finished it. No call waits for it or
+  fails because of it: until the answer is there, the header isn't.
+*/
+
+import core.addresses
+import core.settings.{Settings}
+import crypto
+import env
+import json
+import shared
+import time
+import tokens.exchange
+import tokens.source.{Source}
+import tokens.token.{Token}
+
+let HOUR = 3_600
+
+// Good for 6 hours, and asked again after 5.
+let GOOD_FOR = 21_600
+let ASK_AFTER = 18_000
+
+// The rest after a failure: 15 minutes, then twice as long each time, up to 6 hours.
+let FIRST_REST = 900
+
+// The longest text to send with each call.
+let LONGEST = 8_192
+
+type Locations {
+  private source: Source
+  private settings: Settings
+
+  // Under "", what Google said.
+  private said: shared.Table[String, String]
+  private good_until: shared.Number
+  private ask_at: shared.Number
+  private rest: shared.Number
+
+  // What to send with a call to this address, "" for nothing. The first time it begins
+  // to ask, with the token of the call.
+  fn header(self, address: String, token: Token) -> String {
+    if not is_for(address) {
+      return ""
+    }
+    let now = time.now().unix()
+    let due = self.ask_at.get()
+
+    // One process asks. The others see a time that's later.
+    if now >= due and self.ask_at.swap(due, now + HOUR) {
+      spawn ask(self, token)
+    }
+    now < self.good_until.get() ? self.said.get("") ?? "" : ""
+  }
+}
+
+// The locations of a session, `none` when nobody wants them.
+fn of(source: Source, universe: String, settings: Settings) -> Locations? {
+  let variable = (env.get("GOOGLE_AUTH_TRUST_BOUNDARY_ENABLED") ?? "").trim().lower()
+  let wanted = settings.allowed_locations or variable == "true" or variable == "1"
+  if not wanted or universe != addresses.GOOGLE {
+    return none
+  }
+  Locations(source, settings, shared.table(), shared.number(0), shared.number(0), shared.number(FIRST_REST))
+}
+
+// Google's services, but those that have one region anyway, and those that give tokens.
+private fn is_for(address: String) -> Bool {
+  let server = addresses.server_of(address, "the address") catch _ {
+    return false
+  }
+  let gives_tokens = ["iam.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com"].contains(server)
+  server.ends_with(".{addresses.GOOGLE}") and not server.ends_with(".rep.{addresses.GOOGLE}") and not gives_tokens
+}
+
+private type Answer {
+  encodedLocations: String = ""
+}
+
+private fn ask(l: Locations, token: Token) {
+  let text = fetch(l, token) catch _ { "" }
+  let now = time.now().unix()
+  if text != "" {
+    l.said.put("", text)
+    let _ = l.good_until.set(now + GOOD_FOR)
+    let _ = l.rest.set(FIRST_REST)
+    let _ = l.ask_at.set(now + ASK_AFTER)
+    return
+  }
+
+  // Programs that began together don't ask together again: between half of it and all.
+  let rest = l.rest.get()
+  let part = crypto.random_bytes(1).byte(0)
+  let _ = l.rest.set(rest * 2 < GOOD_FOR ? rest * 2 : GOOD_FOR)
+  let _ = l.ask_at.set(now + rest / 2 + rest / 2 * part / 255)
+}
+
+private fn fetch(l: Locations, token: Token) -> String! {
+  let path = l.source.locations(l.settings)
+  if addresses.has_blank(path) or path.contains("?") or path.contains("#") or path.contains("..") {
+    return Invalid("gcp: the account's name isn't one")
+  }
+  let address = "https://iamcredentials.{addresses.GOOGLE}/v1/{path}/allowedLocations"
+  let ask = exchange.client(l.settings).with_headers({"authorization": "{token.scheme} {token.text}"})
+  let body = exchange.Question("Google's list of regions", address, ask, "GET", [token.text]).send(l.settings)
+  let a: Answer = json.decode(body)
+  if a.encodedLocations.len() > LONGEST or addresses.has_blank(a.encodedLocations) {
+    return Unavailable("gcp: Google's list of regions can't be sent back")
+  }
+  a.encodedLocations
+}
+
+/*
+  The path of a pool, from the audience of federation:
+
+    //iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/shop/providers/github
+    //iam.googleapis.com/locations/global/workforcePools/shop/providers/okta
+*/
+fn of_pool(audience: String) -> String! {
+  let start = "//iam.{addresses.GOOGLE}/"
+  let end = audience.find("/providers/") ?? 0
+  let known = audience.contains("/workloadIdentityPools/") or audience.contains("/workforcePools/")
+  if not audience.starts_with(start) or end < start.len() or not known {
+    return Invalid("gcp: the audience isn't a pool of Google's")
+  }
+  audience.slice(start.len(), end)
+}

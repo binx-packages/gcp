@@ -120,6 +120,12 @@ type Settings {
   // How long to look for Google's metadata server, on a machine that may not be Google's.
   metadata_timeout_ms: Int = 1_000
 
+  // Sends with each call in which regions the credentials may be used, when your
+  // organization limits that (regional access boundaries). Google hasn't finished it, and
+  // its own libraries leave it off too; GOOGLE_AUTH_TRUST_BOUNDARY_ENABLED=true turns it
+  // on in both.
+  allowed_locations: Bool = false
+
   // ---------------------------------------------------------------- connections
 
   // A file with your own certificate authority, "" for the system's.

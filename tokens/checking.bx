@@ -4,7 +4,7 @@
   x-goog-iap-jwt-assertion (Identity-Aware Proxy).
 
     let google = gcp.guard("https://orders-abc123-nn.a.run.app")
-    let who = google.check(token)?
+    let who: Caller = google.verify(token)?.read()
 */
 
 import jwks

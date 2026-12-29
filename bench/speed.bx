@@ -1,0 +1,120 @@
+/*
+  speed.bx: the same work as bench/go and bench/rust. Each line is
+  what|who|microseconds each|an answer to compare. See run.sh.
+*/
+
+import env
+import fs
+import gcp
+import time
+
+// The same fields that Google's libraries for Go and Rust read.
+type Nothing {
+}
+
+type Replication {
+  automatic: Nothing? = none
+}
+
+type Secret {
+  name: String
+  replication: Replication = Replication()
+  createTime: String = ""
+  labels: Map[String, String] = {}
+  etag: String = ""
+}
+
+type Secrets {
+  secrets: List[Secret] = []
+}
+
+type Payload {
+  data: String = ""
+}
+
+type Version {
+  name: String = ""
+  payload: Payload = Payload()
+}
+
+fn report(what: String, started: Int, count: Int, answer: Int) {
+  let us = (time.now_ns() - started).to_float() / count.to_float() / 1000.0
+  print("{what}|gcp|{us.fixed(4)}|{answer}")
+}
+
+fn some_calls(api: gcp.Service, count: Int, done: Channel[Int]) {
+  var n = 0
+  for _ in 0..count {
+    let v: Version = api.get("/v1/projects/montreal-shop/secrets/db/versions/latest:access") catch _ { Version() }
+    n += v.payload.data.len()
+  }
+  done.send(n)
+}
+
+fn main() -> ! {
+  let file = fs.read(env.get("BENCH_KEY") ?? "")
+  let settings = gcp.Settings(self_signed: true)
+  let address = "http://127.0.0.1:{env.get("BENCH_PORT") ?? ""}"
+
+  // From the text of a key file to a signed token.
+  var at = time.now_ns()
+  var n = 0
+  for _ in 0..200 {
+    let s = gcp.session_from_json(file, gcp.ServiceAccount, settings)
+    n += s.token()?.text.len() > 400 ? 1 : 0
+    s.close()
+  }
+  report("a key file to a signed token", at, 200, n)
+
+  // The headers of a call, with a token that is kept.
+  let session = gcp.session_from_json(file, gcp.ServiceAccount, settings)
+  let _ = session.headers()
+  at = time.now_ns()
+  n = 0
+  for _ in 0..200_000 {
+    n += (session.headers()?["authorization"] ?? "").len() > 400 ? 1 : 0
+  }
+  report("the headers with a kept token", at, 200_000, n)
+
+  let api = session.service(gcp.SecretManager)?.with_address(address)
+  let one = "/v1/projects/montreal-shop/secrets/db/versions/latest:access"
+  let _: Version = api.get(one)
+
+  at = time.now_ns()
+  n = 0
+  for _ in 0..5_000 {
+    let v: Version = api.get(one)
+    n += v.payload.data.len()
+  }
+  report("a small call", at, 5_000, n)
+
+  at = time.now_ns()
+  n = 0
+  for _ in 0..5_000 {
+    let v: Version = api.get("/v1/projects/montreal-shop/secrets/gone") catch NotFound(e) {
+      n += (e.fields["reason"] ?? "") == "RESOURCE_NOT_FOUND" ? 1 : 0
+      Version()
+    }
+    n += v.name.len()
+  }
+  report("a call that fails (404)", at, 5_000, n)
+
+  at = time.now_ns()
+  n = 0
+  for _ in 0..300 {
+    let all: Secrets = api.get("/v1/projects/montreal-shop/secrets")
+    n += all.secrets.len() + (all.secrets[999].labels["city"] ?? "").len()
+  }
+  report("a list of 1,000 secrets", at, 300, n)
+
+  let done: Channel[Int] = channel(32)
+  at = time.now_ns()
+  for _ in 0..32 {
+    spawn some_calls(api, 1_000, done)
+  }
+  n = 0
+  for _ in 0..32 {
+    n += done.receive() ?? 0
+  }
+  report("a small call, 32 at a time", at, 32_000, n)
+}

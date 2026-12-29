@@ -18,6 +18,7 @@ import federation.{amazon, certificate, program, shape}
 import http
 import json
 import tokens.exchange
+import tokens.locations
 import tokens.source.{Source, Want}
 import tokens.token.{Token}
 
@@ -90,6 +91,10 @@ type External implements Source {
 
     let a = trade.send(want.scopes, want)
     token.make(a.access_token, a.expires_in, "Google's exchange of tokens")
+  }
+
+  fn locations(self, _settings: Settings) -> String! {
+    locations.of_pool(self.audience)
   }
 
   private fn subject_token(self, w: shape.Where, settings: Settings) -> String! {
