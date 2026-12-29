@@ -10,8 +10,8 @@
 
 import aws
 import core.addresses
+import core.allowing.{allow, allow_file}
 import core.files
-import core.problems
 import core.settings.{Settings}
 import credentials.sts
 import federation.{amazon, certificate, program, shape}
@@ -185,18 +185,19 @@ private fn check_source(w: shape.Where, settings: Settings) -> ! {
     some(c) -> {
       ways += 1
       certificate.check(c)
-      for path in [c.certificate_config_location, c.trust_chain_path] {
-        if path != "" {
-          allow(trust.local or trust.files.contains(path), "read", path, "files")
-        }
+      if c.trust_chain_path != "" {
+        allow_file(c.trust_chain_path, trust)
       }
+
+      // Also this computer's own: it isn't for whoever sends a file.
+      allow_file(certificate.place_of(c), trust)
     }
     none -> {}
   }
 
   if w.file != "" {
     ways += 1
-    allow(trust.local or trust.files.contains(w.file), "read", w.file, "files")
+    allow_file(w.file, trust)
   }
   if w.url != "" {
     ways += 1
@@ -207,14 +208,5 @@ private fn check_source(w: shape.Where, settings: Settings) -> ! {
   }
   if ways != 1 {
     return Invalid("gcp: the file's credential_source has one of file, url, executable, certificate and environment_id, not {ways}")
-  }
-}
-
-private fn allow(fine: Bool, what: String, name: String, list: String) -> ! {
-  if not fine {
-    return Forbidden(
-      "gcp: the credentials file wants to {what} {problems.cut(name)}. If that's right, allow it: Trust({list}: [...])",
-      { "wants": name }
-    )
   }
 }

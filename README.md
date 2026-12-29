@@ -160,7 +160,7 @@ The project is the first of: `Settings(project:)`, `GOOGLE_CLOUD_PROJECT`, the c
 | `ExternalAccount` | [Federation](#workload-identity-federation). |
 | `ExternalAccountUser` | A person of a workforce pool. |
 | `ImpersonatedServiceAccount` | An account that other credentials may act as. |
-| `GdchServiceAccount` | Google Distributed Cloud, air-gapped. Its server goes in `Trust(hosts:)`, the API in `Settings(audience:)`. |
+| `GdchServiceAccount` | Google Distributed Cloud, air-gapped. Its server goes in `Trust(hosts:)`, the certificate authority that the file names in `Trust(files:)`, the API in `Settings(audience:)`. |
 
 ## Files from somebody else
 

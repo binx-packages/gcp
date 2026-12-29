@@ -202,6 +202,7 @@ fn test_google_distributed_cloud() -> ! {
   ).encode()
   var settings = pretend.quick()
   settings.trust.hosts = ["gdch.example.qc.ca"]
+  settings.trust.files = [ca]
   settings.audience = "https://api.gdch.example.qc.ca"
 
   http.fake_with(fn(_s) => pretend.token_answer("ya29.gdch", 3600))
@@ -219,6 +220,17 @@ fn test_google_distributed_cloud() -> ! {
   pretend.assert_has(pretend.failure(gcp.session_from_json(good, gcp.GdchServiceAccount, settings)?.token()), "need to know what for")
   let said = fn(text: String, with: gcp.Settings) => pretend.failure(gcp.session_from_json(text, gcp.GdchServiceAccount, with))
   pretend.assert_has(said(good, pretend.quick()), "would send secrets to gdch.example.qc.ca")
+
+  // The file names a certificate authority: read, and believed, only when it's trusted.
+  var careful = settings
+  careful.trust.files = []
+  pretend.assert_has(said(good, careful), "Forbidden: gcp: the credentials file wants to read {ca}")
+  careful.trust.local = true
+  assert_eq(gcp.session_from_json(good, gcp.GdchServiceAccount, careful)?.project()?, "shop")
+  careful.trust.local = false
+  let plain = make(fn(v) => v.without("ca_cert_path"))
+  assert_eq(gcp.session_from_json(plain, gcp.GdchServiceAccount, careful)?.project()?, "shop")
+
   pretend.assert_has(said(make(fn(v) => v.with("format_version", jsonvalue.string("2"))), settings), "only version 1")
   pretend.assert_has(said(make(fn(v) => v.without("name")), settings), "needs project and name")
   pretend.assert_has(said(make(fn(v) => v.with("private_key", jsonvalue.string("x"))), settings), "the private_key of orders can't be read")

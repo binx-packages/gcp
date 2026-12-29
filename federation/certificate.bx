@@ -51,8 +51,13 @@ fn gcloud_folder() -> String {
   named == "" ? "{env.get("HOME") ?? ""}/.config/gcloud" : named
 }
 
+// The description that these credentials use.
+fn place_of(c: Certificate) -> String {
+  c.use_default_certificate_config ? usual_place() : c.certificate_config_location
+}
+
 fn files_of(c: Certificate, settings: Settings) -> Files! {
-  let path = c.use_default_certificate_config ? usual_place() : c.certificate_config_location
+  let path = place_of(c)
   let text = files.read_limited(path, "the description of the certificate", settings.max_token_answer)
   let f: ConfigFile = json.decode(text) catch _ {
     return Invalid("gcp: the description of the certificate, {path}, can't be read")

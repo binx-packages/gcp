@@ -502,8 +502,11 @@ fn test_a_certificate() -> ! {
   // Where gcloud leaves it.
   let usual = '{"certificate": {"use_default_certificate_config": true}}'
   env.set("CLOUDSDK_CONFIG", home)
-  pretend.assert_has(pretend.failure(open(usual, gcp.Trust())?.token()), "{home}/certificate_config.json")
+  pretend.assert_has(pretend.failure(open(usual, gcp.Trust(local: true))?.token()), "{home}/certificate_config.json")
+
+  // This computer's own certificate isn't for whoever sends a file.
+  pretend.assert_has(pretend.failure(open(usual, gcp.Trust())), "Forbidden: gcp: the credentials file wants to read {home}/certificate_config.json")
   env.set("GOOGLE_API_CERTIFICATE_CONFIG", "{home}/named.json")
-  pretend.assert_has(pretend.failure(open(usual, gcp.Trust())?.token()), "{home}/named.json")
+  pretend.assert_has(pretend.failure(open(usual, gcp.Trust(files: ["{home}/named.json"]))?.token()), "{home}/named.json can't be read")
   pretend.assert_has(pretend.failure(open('{"certificate": {}}', gcp.Trust(local: true))), "has either")
 }

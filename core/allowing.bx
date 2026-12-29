@@ -1,0 +1,21 @@
+/*
+  allowing: what a credentials file wants to do, and whether the program trusts it to.
+*/
+
+import core.problems
+import core.settings.{Trust}
+
+// Forbidden unless it's `fine`. `list` is the field of Trust that would allow it.
+fn allow(fine: Bool, what: String, name: String, list: String) -> ! {
+  if not fine {
+    return Forbidden(
+      "gcp: the credentials file wants to {what} {problems.cut(name)}. If that's right, allow it: Trust({list}: [...])",
+      { "wants": name }
+    )
+  }
+}
+
+// A file that the credentials file names, to be read.
+fn allow_file(path: String, trust: Trust) -> ! {
+  allow(trust.local or trust.files.contains(path), "read", path, "files")
+}
