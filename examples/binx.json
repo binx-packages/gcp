@@ -3,7 +3,7 @@
   "dependencies": {
     "gcp": "..",
     "jwt": "github.com/binx-packages/jwt@0.2.0",
-    "x509": "github.com/binx-packages/x509@0.2.0"
+    "x509": "github.com/binx-packages/x509@0.2.2"
   },
   "permissions": {
     "gcp": [
