@@ -2,7 +2,7 @@
   "name": "gcp",
   "license": "Apache-2.0",
   "dependencies": {
-    "aws": "github.com/binx-packages/aws@0.1.0",
+    "aws": "github.com/binx-packages/aws@0.1.2",
     "jwks": "github.com/binx-packages/jwks@0.2.0",
     "jwt": "github.com/binx-packages/jwt@0.2.0",
     "jsonvalue": "github.com/binx-packages/jsonvalue@0.1.0",
