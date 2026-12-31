@@ -327,15 +327,22 @@ type Upload {
   private fn ask(self, method: String, place: String, headers: Map[String, String], data: Bytes) -> http.Response! {
     let s = self.request.service
     var ask = request.client(s.session.settings).with_headers(headers).with_bytes(data, self.body_type)
+    var hide = [place]
 
     // The address opens the door by itself. The token goes with it only to the server
     // that it was going to anyway.
     if addresses.origin_of(place) == addresses.origin_of(s.address) {
-      ask = ask.with_headers(session.headers_of(s.session, s.how, s.address, "")?)
+      let auth = session.headers_of(s.session, s.how, s.address, "")
+      ask = ask.with_headers(auth)
+      hide.append(session.proofs_in(auth))
     }
-    ask.send(method, place) catch e {
-      return problems.no_answer(s.name, e, [place])
+    var r = ask.send(method, place) catch e {
+      return problems.no_answer(s.name, e, hide)
     }
+    if r.code >= 400 {
+      r.body = problems.clean(r.body, hide)
+    }
+    r
   }
 }
 

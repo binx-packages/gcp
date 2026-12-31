@@ -1,0 +1,48 @@
+// What proves who calls stays out of every message, also when the server, or a proxy on
+// the way, repeats what it was sent: messages go to logs.
+
+import gcp
+import http
+import tests.pretend
+
+let TOKEN = "ya29.the-very-secret-token"
+let KEY = "AIza-the-very-secret-key"
+
+// Says the headers it got, as its reason for refusing.
+fn mirror(s: http.Sent) -> http.Response {
+  var all = ""
+  for name, value in s.headers {
+    all += "{name}={value} "
+  }
+  http.text('{"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "you sent ALL"}}'.replace("ALL", all)).status(400)
+}
+
+fn assert_hidden(text: String) {
+  assert(text.contains("[hidden]"), text)
+  assert(not text.contains(TOKEN) and not text.contains(KEY), text)
+}
+
+fn test_a_server_that_repeats_the_token() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(mirror)
+  let storage = gcp.session_with_token(TOKEN, pretend.quick())?.service(gcp.Storage)
+  assert_hidden(pretend.failure(storage.request(gcp.Get, "/storage/v1/b").send()))
+  assert_hidden(pretend.failure(storage.request(gcp.Post, "/storage/v1/b").attempt()))
+}
+
+fn test_a_server_that_repeats_the_key() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(mirror)
+  let maps = gcp.session_with_key(KEY, pretend.quick())?.service(gcp.Storage)
+  assert_hidden(pretend.failure(maps.request(gcp.Get, "/storage/v1/b").send()))
+}
+
+fn test_an_upload_that_goes_on() -> ! {
+  let _ = pretend.clean()
+  http.fake_with(mirror)
+  let storage = gcp.session_with_token(TOKEN, pretend.quick())?.service(gcp.Storage)
+  let place = "https://storage.googleapis.com/upload/o?upload_id=the-place"
+  let said = pretend.failure(storage.upload("/upload/o").data("bagel".to_bytes()).resume(place).send())
+  assert_hidden(said)
+  assert(not said.contains("the-place"), said)
+}

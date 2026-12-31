@@ -334,7 +334,9 @@ What is larger than a piece (8 MB, `piece_size(bytes)`) goes in pieces, and afte
 ```
 let got = storage.download(path).save("carte.pdf")   // through carte.pdf.part: a whole file or none
 let small = storage.download(path).bytes()           // in memory
-storage.download(path).each_part(fn(data) => hash.add(data))
+
+let copy = fs.create("copy.pdf")
+storage.download(path).each_part(fn(data) => copy.write_block(data))   // a part at a time, for a function of yours
 ```
 
 A cut download goes on where it stopped, with the same version of the file. `from_byte(n)` and `to_byte(n)` ask for a part, `progress(f)` tells how far it is. The answer says the size, type, etag and generation, and in `checked` whether the CRC32C was there and right. A wrong one is a failure.

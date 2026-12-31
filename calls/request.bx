@@ -188,26 +188,26 @@ type Request {
     let first = session.headers_of(self.service.session, self.service.how, self.service.address, "")
     let r = self.exchange(first)
     if r.code != 401 or not first.has("authorization") {
-      return self.checked(r)
+      return self.checked(r, first)
     }
     let old = first["authorization"] ?? ""
     let second = session.headers_of(self.service.session, self.service.how, self.service.address, old.slice((old.find(" ") ?? 0) + 1, old.len()))
-    self.checked(self.exchange(second)?)
+    self.checked(self.exchange(second)?, second)
   }
 
   private fn exchange(self, auth: Map[String, String]) -> http.Response! {
     let ask = self.pending(auth)
     let address = address(self)
     ask.send(self.method.text(), address) catch e {
-      return problems.no_answer(self.service.name, e, [])
+      return problems.no_answer(self.service.name, e, session.proofs_in(auth))
     }
   }
 
-  private fn checked(self, r: http.Response) -> http.Response! {
+  private fn checked(self, r: http.Response, auth: Map[String, String]) -> http.Response! {
     if r.code >= 200 and r.code < 300 or r.code == 304 {
       return r
     }
-    problems.of(self.service.name, r, [])
+    problems.of(self.service.name, r, session.proofs_in(auth))
   }
 
   private fn pending(self, auth: Map[String, String]) -> http.Pending {

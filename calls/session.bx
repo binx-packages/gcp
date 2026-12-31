@@ -287,6 +287,13 @@ fn headers_of(s: Session, how: How, address: String, refused: String) -> Map[Str
   out
 }
 
+// The token or the key in these headers. No message has them: a server, or a proxy on
+// the way, can repeat what it was sent.
+fn proofs_in(headers: Map[String, String]) -> List[String] {
+  let said = headers["authorization"] ?? ""
+  [said.slice((said.find(" ") ?? -1) + 1, said.len()), headers["x-goog-api-key"] ?? ""]
+}
+
 private fn token_of(s: Session, want: Want, refused: String) -> Token! {
   refused == "" ? s.keeper.token(want)? : s.keeper.instead_of(want, refused)?
 }
